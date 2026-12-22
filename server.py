@@ -127,13 +127,21 @@ def load_pin():
 
 
 def set_pin_interactive():
-    import getpass
+    import unicodedata
+    print("リモートデスクトップの PIN（数字 4 桁）を設定します。")
+    print("日本語入力はオフ（半角）にしてから入力してください。")
     while True:
-        a = getpass.getpass("新しい PIN（数字 4 桁、入力は表示されません）: ").strip()
-        if len(a) != 4 or not a.isdigit():
+        try:
+            a = input("新しい PIN を入力して Enter: ")
+        except EOFError:
+            return
+        # 日本語入力がオンのままの全角数字（１２３４）も半角にそろえる
+        a = unicodedata.normalize("NFKC", a).strip()
+        if len(a) != 4 or not (a.isascii() and a.isdigit()):
             print("数字 4 桁で入力してください。")
             continue
-        if getpass.getpass("もう一度入力: ").strip() != a:
+        b = unicodedata.normalize("NFKC", input("確認のため、もう一度入力して Enter: ")).strip()
+        if b != a:
             print("一致しませんでした。もう一度どうぞ。")
             continue
         break

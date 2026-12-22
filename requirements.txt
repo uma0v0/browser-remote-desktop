@@ -1,0 +1,7 @@
+aiohttp>=3.9
+mss>=9.0
+pillow>=10.0
+pynput>=1.7.6
+numpy>=1.24
+PyAudioWPatch>=0.2.12; sys_platform == "win32"
+dxcam>=0.0.5; sys_platform == "win32"

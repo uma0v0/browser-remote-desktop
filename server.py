@@ -1072,7 +1072,11 @@ body.sub #c{cursor:none}
 #tools.hide{display:none}
 #menu{position:fixed;right:10px;bottom:calc(60px + env(safe-area-inset-bottom));z-index:3;
   display:none;flex-direction:column;gap:4px;background:#1b1b1bf0;border:1px solid #555;
-  border-radius:10px;padding:6px}
+  border-radius:10px;padding:6px;
+  /* 画面の高さが足りないときはスクロールする（上の項目がはみ出して見えなくならないように） */
+  max-height:calc(100vh - 80px - env(safe-area-inset-bottom));max-height:calc(100dvh - 80px);
+  overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+#menu button{flex:0 0 auto}
 #menu.show{display:flex}
 #menu button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:8px;
   padding:10px 14px;font-size:15px;text-align:left}

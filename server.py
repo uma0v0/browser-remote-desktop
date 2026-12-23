@@ -1060,6 +1060,9 @@ html,body{margin:0;height:100%;background:#111;overflow:hidden;touch-action:none
 #c{position:absolute;inset:0;width:100%;height:100%}
 #status{position:fixed;left:8px;top:8px;color:#bbb;font-size:13px;z-index:2;
   background:#000a;padding:4px 8px;border-radius:6px}
+body.sub #bar{display:none}
+body.sub.peek #bar{display:flex}
+body.sub #c{cursor:none}
 #bar{position:fixed;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));display:flex;gap:6px;
   z-index:2;align-items:center}
 #bar button,#bar select{background:#222d;color:#eee;border:1px solid #555;border-radius:8px;
@@ -1125,6 +1128,7 @@ html,body{margin:0;height:100%;background:#111;overflow:hidden;touch-action:none
 <div id="menu">
   <button data-keys="Meta,Shift,s">スクリーンショット（範囲を選ぶ）</button>
   <button data-keys="Meta,PrintScreen">スクリーンショット（全体を PC に保存）</button>
+  <button id="submode">サブディスプレイモード</button>
   <button id="saveimg">この画面をこの端末に画像で保存</button>
   <button data-keys="Escape">Esc キー</button>
   <button data-keys="Alt,F4">選択中のウィンドウを閉じる</button>
@@ -1240,7 +1244,7 @@ function onCursor(m){
   if (m.c && m.c !== curShape) {
     curShape = m.c;
     // Chrome の普段のモードは、手元のカーソルの形を PC に合わせる
-    if (!relMode) cv.style.cursor = curShape;
+    if (!relMode && !subMode) cv.style.cursor = curShape;
   }
   pendingMoves = pendingMoves.filter(v => v.s > curAck);
   requestDraw();
@@ -1291,7 +1295,7 @@ function drawShape(shape, x, y, k){
 }
 function drawCursor(d){
   // Chrome の普段のモードでは手元のカーソルがそのまま見えるので描かない
-  if (!curP || !(isTouch || relMode)) return;
+  if (!curP || !(isTouch || relMode || subMode)) return;
   let x = curP[0], y = curP[1];
   const m = monitors[Number(monSel.value)];
   if (relMode && m && pendingMoves.length) {
@@ -1469,6 +1473,7 @@ function flushRel(){
   }
 }
 cv.addEventListener("mousemove", e => {
+  if (subMode) return;  // サブディスプレイモードでは、この端末からは操作しない
   if (relMode) {
     if (!locked()) return;
     const k = relScale();
@@ -1481,6 +1486,7 @@ cv.addEventListener("mousemove", e => {
 });
 cv.addEventListener("mousedown", e => {
   e.preventDefault(); kbd.blur();
+  if (subMode) { peekBar(); return; }
   if (relMode) {
     if (!locked()) { lockClick = true; startRelLock(); return; }
     send({t:"bdown", b:e.button}); return;
@@ -1489,6 +1495,7 @@ cv.addEventListener("mousedown", e => {
 });
 cv.addEventListener("mouseup", e => {
   e.preventDefault();
+  if (subMode) return;
   if (relMode) {
     if (lockClick) { lockClick = false; return; }
     if (locked()) send({t:"bup", b:e.button});
@@ -1542,6 +1549,7 @@ document.addEventListener("pointerlockchange", () => {
 cv.addEventListener("contextmenu", e => e.preventDefault());
 cv.addEventListener("wheel", e => {
   e.preventDefault();
+  if (subMode) return;
   wheelAcc += e.deltaY * (e.deltaMode === 1 ? 33 : 1);
   const steps = Math.trunc(wheelAcc / 100);
   if (steps) { wheelAcc -= steps * 100; send({t:"wheel", dy: -steps}); }
@@ -1559,6 +1567,7 @@ function twoInfo(e){
 function endDrag(){ if (touch && touch.dragging) send({t:"up", b:0, ...touch.p}); }
 cv.addEventListener("touchstart", e => {
   e.preventDefault();
+  if (subMode) { peekBar(); return; }
   if (e.touches.length === 2) {
     clearTimeout(lpTimer); endDrag(); touch = null;
     const t = twoInfo(e);
@@ -1576,6 +1585,7 @@ cv.addEventListener("touchstart", e => {
 }, {passive:false});
 cv.addEventListener("touchmove", e => {
   e.preventDefault();
+  if (subMode) return;
   if (e.touches.length === 2 && two) {
     const t = twoInfo(e), dx = t.mx - two.mx0, dy = t.my - two.my0;
     if (!two.mode && frame) {
@@ -1610,6 +1620,7 @@ cv.addEventListener("touchmove", e => {
 }, {passive:false});
 function touchEnd(e, cancelled){
   e.preventDefault(); clearTimeout(lpTimer);
+  if (subMode) { touch = null; two = null; return; }
   if (e.touches.length < 2) two = null;
   if (!touch) return;
   if (touch.dragging) endDrag();
@@ -1630,11 +1641,13 @@ addEventListener("keydown", e => {
     e.preventDefault(); return;
   }
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
+  if (subMode) return;
   if (e.isComposing || e.key === "Process" || e.key === "Unidentified") return;
   e.preventDefault(); send({t:"kd", key:e.key, code:e.code});
 });
 addEventListener("keyup", e => {
   if (lockEl.classList.contains("show")) return;
+  if (subMode) return;
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
   if (e.key === "Process" || e.key === "Unidentified") return;
   e.preventDefault(); send({t:"ku", key:e.key, code:e.code});
@@ -1695,6 +1708,52 @@ document.getElementById("saveimg").addEventListener("click", () => {
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     showStatus("画像を保存しました（画質の設定どおりの解像度です）", 2500);
   }, "image/png");
+});
+// ---------- サブディスプレイモード ----------
+// PC の画面を映すだけの端末にする：PC のカーソルを描き、この端末からの操作は送らず、
+// ツールバーを隠し、画面が消えないようにする。画面をタップ／クリックするとツールバーが少し出る。
+let subMode = false, wakeLock = null, peekTimer = null;
+function peekBar(){
+  document.body.classList.add("peek");
+  clearTimeout(peekTimer);
+  peekTimer = setTimeout(() => { document.body.classList.remove("peek"); menu.classList.remove("show"); }, 5000);
+}
+async function keepAwake(){
+  if (!subMode || document.hidden) return;
+  if (!("wakeLock" in navigator)) return false;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    return true;
+  } catch (_) { return false; }
+}
+document.addEventListener("visibilitychange", () => { if (subMode && !document.hidden) keepAwake(); });
+async function setSubMode(on, fromClick){
+  subMode = on;
+  document.body.classList.toggle("sub", on);
+  document.getElementById("submode").classList.toggle("on", on);
+  document.getElementById("submode").textContent = on ? "サブディスプレイモードを終了" : "サブディスプレイモード";
+  try { localStorage.setItem("rd_sub", on ? "1" : "0"); } catch(_) {}
+  if (on) {
+    if (relMode) relBtn.click();          // 「またぐ」は使わない
+    cv.style.cursor = "none";
+    send({t:"release"});
+    if (fromClick && !document.fullscreenElement && document.documentElement.requestFullscreen)
+      document.documentElement.requestFullscreen().catch(() => {});
+    const awake = await keepAwake();
+    showStatus(awake === false
+      ? "サブディスプレイモード（画面が消えないようにするには https の URL で開くか、端末の自動ロックをオフにしてください）"
+      : "サブディスプレイモード：画面をタップするとツールバーが出ます", 4000);
+  } else {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    document.body.classList.remove("peek");
+    cv.style.cursor = curShape;
+    showStatus("サブディスプレイモードを終了しました", 1500);
+  }
+  requestDraw();
+}
+document.getElementById("submode").addEventListener("click", () => {
+  menu.classList.remove("show");
+  setSubMode(!subMode, true);
 });
 let quitting = false, manualClose = false;
 // ホーム画面に追加したときは Safari の再読み込みボタンがないので、ここから再読み込みできるようにする
@@ -1816,6 +1875,8 @@ document.getElementById("tg").addEventListener("click", e => {
   tools.classList.toggle("hide");
   e.target.textContent = tools.classList.contains("hide") ? "▴" : "▾";
 });
+// 前回サブディスプレイモードだった端末は、開いたときからサブディスプレイモードにする
+try { if (localStorage.getItem("rd_sub") === "1") setSubMode(true, false); } catch(_) {}
 </script>
 </body></html>
 """

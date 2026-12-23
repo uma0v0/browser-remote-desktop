@@ -1058,6 +1058,8 @@ HTML = r"""<!doctype html>
 html,body{margin:0;height:100%;background:#111;overflow:hidden;touch-action:none;
   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;font-family:system-ui,sans-serif}
 #c{position:absolute;inset:0;width:100%;height:100%}
+/* カーソルだけを描く透明な層。カーソルが動いたときは、画面全体ではなくこの層だけを描き直す */
+#cur{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #status{position:fixed;left:8px;top:8px;color:#bbb;font-size:13px;z-index:2;
   background:#000a;padding:4px 8px;border-radius:6px}
 body.sub #bar{display:none}
@@ -1103,6 +1105,7 @@ body.sub #c{cursor:none}
 #kbd{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px;border:0;padding:0}
 </style></head><body>
 <canvas id="c"></canvas>
+<canvas id="cur"></canvas>
 <div id="status">接続中…</div>
 <div id="bar">
   <div id="tools">
@@ -1207,9 +1210,11 @@ function showStatus(t, hideAfter){
 }
 
 // ---------- 描画 ----------
+const curCv = document.getElementById("cur"), cctx = curCv.getContext("2d");
 function resize(){
   const d = devicePixelRatio || 1;
-  cv.width = Math.round(innerWidth * d); cv.height = Math.round(innerHeight * d);
+  cv.width = curCv.width = Math.round(innerWidth * d);
+  cv.height = curCv.height = Math.round(innerHeight * d);
   draw();
 }
 // 表示の拡大率と位置（CSS ピクセル）。zoom 1 = 全体が収まる大きさ
@@ -1233,7 +1238,7 @@ function draw(){
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(frame, L.x * d, L.y * d, L.w * d, L.h * d);
   rect = L;
-  drawCursor(d);
+  drawCursorLayer();
 }
 
 // ---------- カーソル（ブラウザ側で描く） ----------
@@ -1243,6 +1248,16 @@ function requestDraw(){
   drawQueued = true;
   requestAnimationFrame(() => { drawQueued = false; draw(); });
 }
+let curQueued = false;
+function drawCursorLayer(){
+  cctx.clearRect(0, 0, curCv.width, curCv.height);
+  if (frame) drawCursor(devicePixelRatio || 1);
+}
+function requestCursor(){  // カーソルの層だけを描き直す（軽い）
+  if (curQueued) return;
+  curQueued = true;
+  requestAnimationFrame(() => { curQueued = false; drawCursorLayer(); });
+}
 function onCursor(m){
   curP = m.p; curAck = m.ack || 0;
   if (m.c && m.c !== curShape) {
@@ -1251,34 +1266,34 @@ function onCursor(m){
     if (!relMode && !subMode) cv.style.cursor = curShape;
   }
   pendingMoves = pendingMoves.filter(v => v.s > curAck);
-  requestDraw();
+  requestCursor();
 }
 const ARROW = [[0,0],[0,17],[4,13],[7,20],[10,19],[7,12],[12,12]];
 // 白い線に黒いふちを付けて描く
 function outlined(path, k, w){
-  ctx.lineCap = "round"; ctx.lineJoin = "round";
-  ctx.strokeStyle = "#000"; ctx.lineWidth = (w + 2) * k; path(); ctx.stroke();
-  ctx.strokeStyle = "#fff"; ctx.lineWidth = w * k; path(); ctx.stroke();
+  cctx.lineCap = "round"; cctx.lineJoin = "round";
+  cctx.strokeStyle = "#000"; cctx.lineWidth = (w + 2) * k; path(); cctx.stroke();
+  cctx.strokeStyle = "#fff"; cctx.lineWidth = w * k; path(); cctx.stroke();
 }
 function dblArrow(x, y, k, ang){
   const c = Math.cos(ang), s = Math.sin(ang), L = 9 * k, H = 4 * k;
   outlined(() => {
-    ctx.beginPath();
+    cctx.beginPath();
     for (const sg of [1, -1]) {
       const ex = x + c * L * sg, ey = y + s * L * sg;
-      ctx.moveTo(x, y); ctx.lineTo(ex, ey);
-      ctx.moveTo(ex, ey); ctx.lineTo(ex - (c * H - s * H) * sg, ey - (s * H + c * H) * sg);
-      ctx.moveTo(ex, ey); ctx.lineTo(ex - (c * H + s * H) * sg, ey - (s * H - c * H) * sg);
+      cctx.moveTo(x, y); cctx.lineTo(ex, ey);
+      cctx.moveTo(ex, ey); cctx.lineTo(ex - (c * H - s * H) * sg, ey - (s * H + c * H) * sg);
+      cctx.moveTo(ex, ey); cctx.lineTo(ex - (c * H + s * H) * sg, ey - (s * H - c * H) * sg);
     }
   }, k, 1.6);
 }
 function drawShape(shape, x, y, k){
   if (shape === "text") {          // I の字（中心が指す位置）
     outlined(() => {
-      ctx.beginPath();
-      ctx.moveTo(x, y - 9 * k); ctx.lineTo(x, y + 9 * k);
-      ctx.moveTo(x - 3.5 * k, y - 9 * k); ctx.lineTo(x + 3.5 * k, y - 9 * k);
-      ctx.moveTo(x - 3.5 * k, y + 9 * k); ctx.lineTo(x + 3.5 * k, y + 9 * k);
+      cctx.beginPath();
+      cctx.moveTo(x, y - 9 * k); cctx.lineTo(x, y + 9 * k);
+      cctx.moveTo(x - 3.5 * k, y - 9 * k); cctx.lineTo(x + 3.5 * k, y - 9 * k);
+      cctx.moveTo(x - 3.5 * k, y + 9 * k); cctx.lineTo(x + 3.5 * k, y + 9 * k);
     }, k, 1.4);
     return true;
   }
@@ -1287,12 +1302,12 @@ function drawShape(shape, x, y, k){
   if (ang !== undefined) { dblArrow(x, y, k, ang); return true; }
   if (shape === "move") { dblArrow(x, y, k, 0); dblArrow(x, y, k, Math.PI / 2); return true; }
   if (shape === "crosshair") {
-    outlined(() => { ctx.beginPath(); ctx.moveTo(x - 9*k, y); ctx.lineTo(x + 9*k, y);
-                     ctx.moveTo(x, y - 9*k); ctx.lineTo(x, y + 9*k); }, k, 1.4);
+    outlined(() => { cctx.beginPath(); cctx.moveTo(x - 9*k, y); cctx.lineTo(x + 9*k, y);
+                     cctx.moveTo(x, y - 9*k); cctx.lineTo(x, y + 9*k); }, k, 1.4);
     return true;
   }
   if (shape === "wait") {
-    outlined(() => { ctx.beginPath(); ctx.arc(x, y, 8 * k, 0, Math.PI * 1.5); }, k, 2.5);
+    outlined(() => { cctx.beginPath(); cctx.arc(x, y, 8 * k, 0, Math.PI * 1.5); }, k, 2.5);
     return true;
   }
   return false;  // 矢印（リンクの上などは矢印で代用）
@@ -1320,11 +1335,11 @@ function drawCursor(d){
   const k = Math.max(0.9, rect.h / 900) * d;
   if (curShape === "none") return;
   if (drawShape(curShape, sx, sy, k)) return;
-  ctx.beginPath();
-  ARROW.forEach(([px, py], i) => i ? ctx.lineTo(sx + px * k, sy + py * k) : ctx.moveTo(sx + px * k, sy + py * k));
-  ctx.closePath();
-  ctx.fillStyle = "#fff"; ctx.fill();
-  ctx.lineWidth = 1.3 * k; ctx.strokeStyle = "#000"; ctx.stroke();
+  cctx.beginPath();
+  ARROW.forEach(([px, py], i) => i ? cctx.lineTo(sx + px * k, sy + py * k) : cctx.moveTo(sx + px * k, sy + py * k));
+  cctx.closePath();
+  cctx.fillStyle = "#fff"; cctx.fill();
+  cctx.lineWidth = 1.3 * k; cctx.strokeStyle = "#000"; cctx.stroke();
 }
 addEventListener("resize", resize);
 resize();
@@ -1473,7 +1488,7 @@ function flushRel(){
     relX -= dx; relY -= dy; relSeq++;
     pendingMoves.push({s: relSeq, dx, dy});  // PC からの返事が来るまで、先に矢印を動かしておく
     send({t:"rel", dx, dy, s: relSeq});
-    requestDraw();
+    requestCursor();
   }
 }
 cv.addEventListener("mousemove", e => {

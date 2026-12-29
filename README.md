@@ -10,7 +10,8 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 - Chrome の「またぐ」モード：手元のマウスで複数のモニターを行き来できる
 - PC の音声をブラウザで再生
 - 画質（低〜最高）とフレームレート（15 / 30 / 60fps）の切り替え
-- 変わった部分だけを送るので通信量が少ない。GPU（Desktop Duplication）で撮影し、使えないときは自動で CPU に切り替わる
+- 映像は H.264 で送るので、動画やスクロールでも通信量が少ない（GPU の圧縮機能があれば GPU、なければ CPU。H.264 を再生できないブラウザには、変わった部分だけを JPEG で送る）
+- 画面は GPU（Desktop Duplication）で撮影し、使えないときは自動で CPU に切り替わる
 - 日本語入力（iPad / iPhone のキーボードで変換した文字をそのまま送れる）
 - iPad 向けの操作：ピンチで拡大、2 本指スクロール、長押しで右クリック、余白なしの「いっぱい」表示
 - よく使う操作のメニュー：Alt+F4、Win+Tab、スクリーンショット、タスクマネージャー、Esc など
@@ -41,8 +42,13 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 | 「またぐ」モード（マウスの固定） | ○ | ○ | ×（マウス操作向けの機能） |
 | 全画面で Esc や Ctrl+W なども PC に送る | ○（https の URL のみ） | × | × |
 | ピンチで拡大・2 本指スクロール | － | － | ○ |
+| H.264 での再生（軽い） | ○ | ○（Safari 16.4 以降 / Firefox 130 以降） | ○（iOS 16.4 以降） |
 
 - 音は、どのブラウザでも 🔊 ボタンを一度押してからでないと鳴りません。
+- H.264 を再生できないブラウザでは、自動で JPEG に切り替わります（動作は少し重くなります）。
+- H.264 の再生（WebCodecs）は、ブラウザの決まりで https の安全な接続のページでしか使えません。`http://192.168.x.x` などで開くと JPEG になります。https の URL（Tailscale）で開くか、ブラウザの設定でそのアドレスを安全扱いにしてください。
+  - Firefox：`about:config` で `dom.securecontext.allowlist`（文字列）に、ポートなしのアドレス（例：`192.168.100.1`）をカンマ区切りで入れる
+  - Chrome / Edge：`chrome://flags/#unsafely-treat-insecure-origin-as-secure` に `http://192.168.100.1:8765,ws://192.168.100.1:8765` のように入れる
 - 数年以上前のブラウザや、テレビ・ゲーム機・電子書籍リーダーなどの簡易的なブラウザでは、うまく動かないことがあります。
 
 **つなぎ方**
@@ -171,6 +177,9 @@ iPad / iPhone の操作：
 | `RD_MONITOR` | 1 | 最初に映すモニター（0 = すべて） |
 | `RD_FPS` | 30 | 最初のフレームレート（1〜60） |
 | `RD_CAPTURE` | （GPU） | `mss` にすると、いつも CPU で撮影する |
+| `RD_H264` | （自動） | H.264 の圧縮方式を指定する（例：`libx264`、`h264_qsv`）。カンマ区切りで順番も指定できる |
+
+映像の方式（H.264 / JPEG）は、「⋯」メニューの「映像の方式」で端末ごとに切り替えられます。H.264 には PyAV（`pip install av`）が必要で、`start.bat` が自動で入れます。入れられなかったときは JPEG だけになります。
 
 ## セキュリティについて
 
@@ -189,11 +198,11 @@ iPad / iPhone の操作：
 - **映像が出ない・固まる**：黒い画面のメッセージを確認してください。「ロック画面や UAC の確認画面」と出ていれば、PC 側で解除すると戻ります。GPU での撮影に問題があるときは `RD_CAPTURE=mss` を試してください。
 - **外から開けない**：操作する端末の Tailscale がオンか確認してください。
 - **https の URL が出ない**：Tailscale の管理画面で MagicDNS と HTTPS Certificates がオンか確認し、`tailscale down` → `tailscale up` を実行してください。
-- **重い・遅れる**：画質やフレームレートを下げてください。`tailscale status` で `relay` と出ている端末は、中継サーバー経由のため遅くなりやすいです。
+- **重い・遅れる**：「⋯」メニューの「統計を表示」で、どこに時間がかかっているかを確認できます。映像の方式が H.264 になっているか確認し、画質やフレームレートを下げてください。`tailscale status` で `relay` と出ている端末は、中継サーバー経由のため遅くなりやすいです。
 
 ## ライセンス
 
 [MIT License](LICENSE)
 
 使っている主なライブラリ（各自のライセンスに従います）：
-aiohttp（Apache-2.0）、mss（MIT）、Pillow（MIT-CMU）、pynput（LGPL-3.0）、numpy（BSD-3-Clause）、PyAudioWPatch（MIT）、dxcam（MIT）
+aiohttp（Apache-2.0）、mss（MIT）、Pillow（MIT-CMU）、pynput（LGPL-3.0）、numpy（BSD-3-Clause）、PyAudioWPatch（MIT）、dxcam（MIT）、PyAV（BSD-3-Clause。同梱の FFmpeg / x264 は LGPL / GPL）

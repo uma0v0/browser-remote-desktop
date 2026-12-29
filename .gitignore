@@ -1,0 +1,21 @@
+# 鍵・証明書（絶対に公開しない）
+token.txt
+pin.txt
+cert.pem
+key.pem
+*.pem
+*.key
+*.crt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / エディター
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/

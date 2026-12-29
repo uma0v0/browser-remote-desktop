@@ -12,6 +12,7 @@
   RD_FPS      最初のフレームレート（既定 30、画面のメニューで 15〜60 に変更可）
 """
 import asyncio
+import base64
 import ctypes
 import hashlib
 import io
@@ -380,6 +381,7 @@ class Grabber:
         self.version = 0        # 画面が変わるたびに増える
         self.error = None
         self.method = None
+        self.published = 0
         # 「すべて」（複数モニターをまとめた画面）は GPU 側に対応する画面がないので CPU で撮る
         combined = len(MONITORS) > 2 and self.key == mon_key(MONITORS[0])
         self.use_dx = USE_DX and not combined
@@ -401,6 +403,7 @@ class Grabber:
     def _publish(self, frame):
         self.latest = frame
         self.version += 1
+        self.published += 1  # 統計用（撮影できた枚数）
 
     def run(self):
         cam, dx_fail, idle_since, dx_next = None, 0, None, 0.0
@@ -572,6 +575,161 @@ class Encoder:
         return b"".join(out)
 
 
+# ---------------- H.264（動画用の圧縮方式） ----------------
+# 変わった部分だけでなく「前の画面との違い」をまとめて送るので、動画やスクロールで通信量がずっと少ない。
+# PyAV（pip install av）が入っていれば使える。GPU の圧縮機能を順に試し、だめなら CPU（libx264）を使う。
+try:
+    import av
+    from av.video.frame import PictureType
+    from fractions import Fraction
+except Exception:
+    av = None
+
+H264_ORDER = ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"]
+# RD_H264=libx264 のように指定すると、その方式だけを使う（うまく再生できないときの切り分け用）
+if os.environ.get("RD_H264"):
+    H264_ORDER = [x.strip() for x in os.environ["RD_H264"].split(",") if x.strip()]
+H264_BAD = set()          # 開けなかった方式（PC ごとに一度だけ試す）
+H264_VARIANT = {}         # 方式ごとに、開けた設定の番号
+H264_LOCK = threading.Lock()
+# 画質メニューの quality → (ビットレート, libx264 の crf)
+H264_RATE = {50: (1_500_000, 32), 65: (4_000_000, 28), 85: (8_000_000, 23), 93: (16_000_000, 19)}
+
+
+def _nal_units(data):
+    """Annex B 形式（00 00 01 区切り）の NAL を (種類, 区切り込みのバイト列) で返す。"""
+    out, i, n = [], 0, len(data)
+    starts = []
+    while i < n - 3:
+        if data[i] == 0 and data[i + 1] == 0 and (data[i + 2] == 1 or (data[i + 2] == 0 and data[i + 3] == 1)):
+            starts.append(i)
+            i += 3 if data[i + 2] == 1 else 4
+        else:
+            i += 1
+    for k, st in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else n
+        hdr = st + (3 if data[st + 2] == 1 else 4)
+        if hdr < n:
+            out.append((data[hdr] & 0x1F, data[st:end]))
+    return out
+
+
+class H264Encoder:
+    def __init__(self):
+        self.ctx = None
+        self.cfg = None
+        self.name = None
+        self.t0 = time.monotonic()
+        self.last_pts = -1
+        self.headers = b""  # SPS と PPS（キーフレームに付いていなければ付け足す）
+
+    def _option_sets(self, name, rate, crf):
+        """その方式で試す設定を、低遅延の設定が多い順に並べる。GPU の世代によっては一部の機能に
+        対応しておらず、開くこと自体が失敗するので、だめなら設定を減らして試し直す。"""
+        if name == "libx264":
+            return [{"preset": "ultrafast", "tune": "zerolatency", "crf": str(crf),
+                     "maxrate": str(rate * 2), "bufsize": str(rate),
+                     "x264-params": "repeat-headers=1"}]
+        if name == "h264_qsv":
+            # max_dec_frame_buffering=1: 再生側に「何枚もためずにすぐ出してよい」と伝える
+            # forced_idr=1: 画面全体を送るときは必ず IDR にする（Chrome は IDR からしか再生できない）
+            return [
+                {"preset": "veryfast", "async_depth": "1", "max_dec_frame_buffering": "1",
+                 "low_delay_brc": "1", "look_ahead": "0", "forced_idr": "1"},
+                {"preset": "veryfast", "async_depth": "1", "max_dec_frame_buffering": "1",
+                 "forced_idr": "1"},
+                {"preset": "veryfast", "async_depth": "1", "forced_idr": "1"},
+                {"preset": "veryfast", "async_depth": "1"},
+            ]
+        if name == "h264_nvenc":
+            return [{"preset": "p1", "tune": "ull", "zerolatency": "1", "rc": "cbr",
+                     "forced-idr": "1", "delay": "0"},
+                    {"preset": "p1", "zerolatency": "1", "forced-idr": "1"}, {}]
+        if name == "h264_amf":
+            return [{"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "forced_idr": "1"},
+                    {"usage": "lowlatency"}, {}]
+        if name == "h264_mf":
+            return [{"scenario": "display_remoting", "rate_control": "cbr"}, {}]
+        return [{}]
+
+    def _open(self, w, h, quality, fps):
+        rate, crf = H264_RATE.get(quality, (8_000_000, 23))
+        for name in H264_ORDER:
+            with H264_LOCK:
+                if name in H264_BAD:
+                    continue
+                start_at = H264_VARIANT.get(name, 0)  # 前に開けた設定から試す
+            sets = self._option_sets(name, rate, crf)
+            last_err = None
+            for i in range(start_at, len(sets)):
+                try:
+                    c = av.CodecContext.create(name, "w")
+                    c.width, c.height = w, h
+                    c.time_base = Fraction(1, 1000)
+                    c.framerate = Fraction(max(1, fps), 1)
+                    c.pix_fmt = "yuv420p" if name == "libx264" else "nv12"
+                    c.gop_size = 600
+                    c.max_b_frames = 0
+                    if name != "libx264":
+                        c.bit_rate = rate
+                    c.options = dict(sets[i])
+                    c.open()
+                    with H264_LOCK:
+                        H264_VARIANT[name] = i
+                    note = "" if i == 0 else f"（設定を {len(sets) - i} 段階に減らして）"
+                    print(f"H.264 の圧縮に {name} を使います{note}（{w}x{h}）")
+                    return c, name
+                except Exception as e:
+                    last_err = e
+            with H264_LOCK:
+                H264_BAD.add(name)
+            print(f"  H.264 の {name} は使えません:", str(last_err).splitlines()[0][:100])
+        return None, None
+
+    def encode(self, frame, scale, quality, fps, force):
+        h0, w0 = frame.shape[:2]
+        w = max(16, int(w0 * scale) // 2 * 2)
+        h = max(16, int(h0 * scale) // 2 * 2)
+        cfg = (w, h, quality)
+        if self.ctx is None or self.cfg != cfg:
+            self.ctx, self.name = self._open(w, h, quality, fps)
+            self.cfg = cfg
+            self.headers = b""
+            force = True
+            if self.ctx is None:
+                raise RuntimeError("H.264 の圧縮方式がどれも使えません")
+        vf = av.VideoFrame.from_ndarray(frame, format="bgra")
+        vf = vf.reformat(width=w, height=h, format=self.ctx.pix_fmt)
+        pts = int((time.monotonic() - self.t0) * 1000)
+        self.last_pts = pts = max(pts, self.last_pts + 1)
+        vf.pts = pts
+        if force:
+            vf.pict_type = PictureType.I
+        try:
+            packets = self.ctx.encode(vf)
+        except Exception:
+            # 圧縮の途中で失敗したら、その方式は使わずに作り直す
+            with H264_LOCK:
+                H264_BAD.add(self.name)
+            self.ctx = None
+            raise
+        data = b"".join(bytes(pk) for pk in packets)
+        if not data:
+            return None
+        nals = _nal_units(data)
+        # キーフレームかどうかは、中身に IDR（NAL の種類 5）があるかで決める。
+        # 圧縮の部品によっては、IDR ではない I フレームもキーフレームと申告するため
+        key = any(t == 5 for t, _ in nals)
+        hdrs = b"".join(b for t, b in nals if t in (7, 8))
+        if hdrs:
+            self.headers = hdrs
+        elif key and self.headers:
+            data = self.headers + data
+        # 先頭: 0x12、キーフレームか、幅、高さ
+        return b"\x12" + struct.pack("<BHH", 1 if key else 0, w, h) + data
+
+
+
 MON_VER = 0  # モニター構成が変わるたびに増える
 
 
@@ -594,6 +752,7 @@ def info_message():
     return json.dumps({
         "t": "info",
         "default": min(MONITOR_INDEX, len(MONITORS) - 1),
+        "h264": av is not None,
         "monitors": [{"w": m["width"], "h": m["height"], "l": m["left"], "t": m["top"]}
                      for m in MONITORS],
     })
@@ -626,6 +785,7 @@ async def sender(ws, state):
     ver = MON_VER
     sid = id(state)
     grabber, seen, failing = None, -1, False
+    h264, h264_dead, was_h264, last_change = None, False, False, 0.0
     try:
         while not ws.closed:
             t0 = loop.time()
@@ -643,6 +803,7 @@ async def sender(ws, state):
                 seen = -1
                 state["force"] = True
             grabber.subscribe(sid, state["fps"])
+            state["grabber"] = grabber
 
             if grabber.error and not failing:
                 failing = True
@@ -657,12 +818,44 @@ async def sender(ws, state):
             force = state.pop("force", False)
             if force:
                 enc.prev = None
+            use_h264 = state.get("codec") == "h264" and av is not None and not h264_dead
+            if use_h264 and h264 is None:
+                h264 = H264Encoder()
+            if use_h264 != was_h264:  # 方式を切り替えたら、最初は画面全体から
+                force, was_h264 = True, use_h264
             frame = grabber.latest
-            if frame is not None and (grabber.version != seen or force):
+            now = loop.time()
+            changed = frame is not None and grabber.version != seen
+            if changed:
+                last_change = now
+            # H.264 は、変化が止まったあとも少しの間だけ同じ画面を送り続けて、画質を仕上げる
+            settle = use_h264 and frame is not None and now - last_change < 0.5
+            if frame is not None and (changed or force or settle):
                 seen = grabber.version
-                data = await loop.run_in_executor(
-                    state["exec"], enc.encode, frame, state["scale"], state["quality"])
+                t_enc = loop.time()
+                data = None
+                if use_h264:
+                    try:
+                        data = await loop.run_in_executor(
+                            state["exec"], h264.encode, frame, state["scale"], state["quality"],
+                            state["fps"], force)
+                        state["codec_name"] = "H.264 " + (h264.name or "")
+                    except Exception as e:
+                        print("H.264 の圧縮に失敗しました。JPEG に切り替えます:", e)
+                        h264_dead = True
+                        state["force"] = True
+                        async with state["lock"]:
+                            await ws.send_str(json.dumps({"t": "codec", "name": "jpeg"}))
+                        continue
+                else:
+                    data = await loop.run_in_executor(
+                        state["exec"], enc.encode, frame, state["scale"], state["quality"])
+                    state["codec_name"] = "JPEG"
                 if data:
+                    st = state["st"]
+                    st["frames"] += 1
+                    st["bytes"] += len(data)
+                    st["enc"] += (loop.time() - t_enc) * 1000
                     # 映像を小分けにして送り、合間にカーソル位置や音声を割り込ませる。
                     # 先頭 1 バイト: 3 = 映像の途中、1 = 映像の最後
                     for i in range(0, len(data), FRAME_CHUNK):
@@ -813,24 +1006,178 @@ if sys.platform == "win32":
         if _h:
             CURSOR_MAP[_h] = _name
 
-    def cursor_shape():
+    def cursor_info():
+        """(形の名前, カーソルのハンドル) を返す。"""
         ci = CURSORINFO()
         ci.cbSize = ctypes.sizeof(CURSORINFO)
         if not _u32.GetCursorInfo(ctypes.byref(ci)):
-            return "default"
+            return "default", None
         if not ci.flags & 1:  # 文字入力中などでカーソルが隠れている
             # マウスがつながっていない PC では Windows がずっとカーソルを隠すので、
             # その場合は隠さずに矢印として扱う
-            return "none" if _u32.GetSystemMetrics(19) else "default"  # 19 = SM_MOUSEPRESENT
-        return CURSOR_MAP.get(ci.hCursor, "default")
+            if _u32.GetSystemMetrics(19):  # 19 = SM_MOUSEPRESENT
+                return "none", None
+            return "default", None
+        # 標準以外のカーソル（ドラッグ中のアイコン付きなど）は "custom"
+        return CURSOR_MAP.get(ci.hCursor, "custom"), ci.hCursor
+
+    # --- カーソルの本物の画像を取り出す ---
+    class ICONINFO(ctypes.Structure):
+        _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD),
+                    ("yHotspot", wintypes.DWORD), ("hbmMask", wintypes.HBITMAP),
+                    ("hbmColor", wintypes.HBITMAP)]
+
+    class BITMAP(ctypes.Structure):
+        _fields_ = [("bmType", wintypes.LONG), ("bmWidth", wintypes.LONG),
+                    ("bmHeight", wintypes.LONG), ("bmWidthBytes", wintypes.LONG),
+                    ("bmPlanes", wintypes.WORD), ("bmBitsPixel", wintypes.WORD),
+                    ("bmBits", ctypes.c_void_p)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                    ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD)]
+
+    _g32 = ctypes.windll.gdi32
+    _H = wintypes.HANDLE
+    _u32.GetIconInfo.argtypes = [_H, ctypes.POINTER(ICONINFO)]
+    _u32.GetDC.restype = _H
+    _u32.GetDC.argtypes = [_H]
+    _u32.ReleaseDC.argtypes = [_H, _H]
+    _u32.FillRect.argtypes = [_H, ctypes.POINTER(wintypes.RECT), _H]
+    _u32.DrawIconEx.argtypes = [_H, ctypes.c_int, ctypes.c_int, _H, ctypes.c_int, ctypes.c_int,
+                                wintypes.UINT, _H, wintypes.UINT]
+    _g32.CreateCompatibleDC.restype = _H
+    _g32.CreateCompatibleDC.argtypes = [_H]
+    _g32.CreateCompatibleBitmap.restype = _H
+    _g32.CreateCompatibleBitmap.argtypes = [_H, ctypes.c_int, ctypes.c_int]
+    _g32.SelectObject.restype = _H
+    _g32.SelectObject.argtypes = [_H, _H]
+    _g32.CreateSolidBrush.restype = _H
+    _g32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+    _g32.DeleteObject.argtypes = [_H]
+    _g32.DeleteDC.argtypes = [_H]
+    _g32.GetObjectW.argtypes = [_H, ctypes.c_int, ctypes.c_void_p]
+    _g32.GetDIBits.argtypes = [_H, _H, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                               ctypes.c_void_p, wintypes.UINT]
+
+    def _render_cursor(hcur, w, h, bg):
+        screen = _u32.GetDC(None)
+        dc = _g32.CreateCompatibleDC(screen)
+        bmp = _g32.CreateCompatibleBitmap(screen, w, h)
+        old = _g32.SelectObject(dc, bmp)
+        try:
+            brush = _g32.CreateSolidBrush(bg)
+            _u32.FillRect(dc, ctypes.byref(wintypes.RECT(0, 0, w, h)), brush)
+            _g32.DeleteObject(brush)
+            _u32.DrawIconEx(dc, 0, 0, hcur, w, h, 0, None, 3)  # 3 = DI_NORMAL
+            bih = BITMAPINFOHEADER(biSize=ctypes.sizeof(BITMAPINFOHEADER), biWidth=w,
+                                   biHeight=-h, biPlanes=1, biBitCount=32, biCompression=0)
+            buf = (ctypes.c_ubyte * (w * h * 4))()
+            _g32.SelectObject(dc, old)
+            _g32.GetDIBits(dc, bmp, 0, h, buf, ctypes.byref(bih), 0)
+            return np.frombuffer(bytes(buf), dtype=np.uint8).reshape(h, w, 4)[:, :, :3].astype(np.int32)
+        finally:
+            _g32.DeleteObject(bmp)
+            _g32.DeleteDC(dc)
+            _u32.ReleaseDC(None, screen)
+
+    def cursor_image(hcur):
+        """カーソルを黒と白の背景に描いて比べ、透明度つきの PNG にする。"""
+        ii = ICONINFO()
+        if not _u32.GetIconInfo(hcur, ctypes.byref(ii)):
+            return None
+        try:
+            bm = BITMAP()
+            _g32.GetObjectW(ii.hbmColor or ii.hbmMask, ctypes.sizeof(BITMAP), ctypes.byref(bm))
+            w = bm.bmWidth
+            h = bm.bmHeight if ii.hbmColor else bm.bmHeight // 2  # 白黒カーソルは上下 2 枚組
+            if not (0 < w <= 256 and 0 < h <= 256):
+                return None
+            black = _render_cursor(hcur, w, h, 0x000000)
+            white = _render_cursor(hcur, w, h, 0xFFFFFF)
+            alpha = np.clip(255 - (white - black).mean(axis=2), 0, 255)
+            a = np.maximum(alpha, 1)[..., None]
+            color = np.clip(black * 255 / a, 0, 255)  # 黒背景の色を透明度で割り戻す
+            rgba = np.dstack([color[..., 2], color[..., 1], color[..., 0], alpha]).astype(np.uint8)
+            out = io.BytesIO()
+            Image.fromarray(rgba, "RGBA").save(out, "PNG")
+            return {"png": out.getvalue(), "hx": int(ii.xHotspot), "hy": int(ii.yHotspot),
+                    "w": w, "h": h}
+        finally:
+            for hb in (ii.hbmMask, ii.hbmColor):
+                if hb:
+                    _g32.DeleteObject(hb)
+
+    def left_button_down():
+        return bool(_u32.GetAsyncKeyState(0x01) & 0x8000)  # 0x01 = VK_LBUTTON
 else:
-    def cursor_shape():
-        return "default"
+    def cursor_info():
+        return "default", None
+
+    def cursor_image(hcur):
+        return None
+
+    def left_button_down():
+        return False
+
+
+CURSOR_IMAGES = {}  # カーソルのハンドル -> 番号と画像（形が変わったときだけ作って送る）
+_CURSOR_IDS = __import__("itertools").count(1)
+
+
+def get_cursor_image(hcur):
+    if not hcur:
+        return None
+    hit = CURSOR_IMAGES.get(hcur)
+    if hit is None:
+        if len(CURSOR_IMAGES) > 64:
+            CURSOR_IMAGES.clear()
+        try:
+            img = cursor_image(hcur)
+        except Exception as e:
+            print("カーソルの画像を取り出せませんでした:", e)
+            img = None
+        hit = CURSOR_IMAGES[hcur] = (next(_CURSOR_IDS), img)
+    return hit
+
+
+async def stats_sender(ws, state):
+    """統計表示がオンのとき、1 秒ごとに Windows 側の数字を送る。"""
+    last_pub, last_t = None, time.monotonic()
+    try:
+        while not ws.closed:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            st = state["st"]
+            g = state.get("grabber")
+            pub = g.published if g else 0
+            if state.get("stats"):
+                dt = max(1e-3, now - last_t)
+                msg = {"t": "stats",
+                       "sent_fps": round(st["frames"] / dt, 1),
+                       "kbps": round(st["bytes"] * 8 / 1000 / dt),
+                       "enc_ms": round(st["enc"] / st["frames"], 1) if st["frames"] else 0,
+                       "cap_fps": round((pub - last_pub) / dt, 1) if last_pub is not None and g else 0,
+                       "method": (g.method if g else None) or "-",
+                       "codec": state.get("codec_name", "-"),
+                       "target_fps": state["fps"]}
+                async with state["lock"]:
+                    await ws.send_str(json.dumps(msg))
+            st["frames"] = st["bytes"] = 0
+            st["enc"] = 0.0
+            last_pub, last_t = pub, now
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
 
 
 async def cursor_sender(ws, state):
     """カーソル位置だけを小さなデータで頻繁に送る（映像より速く届く）。"""
     last = None
+    sent_imgs = set()
     try:
         while not ws.closed:
             await asyncio.sleep(1 / 120)
@@ -844,16 +1191,32 @@ async def cursor_sender(ws, state):
             else:
                 p = None
             try:
-                shape = cursor_shape()
+                shape, hcur = cursor_info()
             except Exception:
-                shape = "default"
-            key = (tuple(p) if p else None, state.get("ack", 0), shape)
+                shape, hcur = "default", None
+            ci = None
+            hit = get_cursor_image(hcur) if shape != "none" else None
+            if hit and hit[1]:
+                ci = hit[0]
+                if ci not in sent_imgs:  # 初めての形なら、先に画像を送る
+                    sent_imgs.add(ci)
+                    img = hit[1]
+                    async with state["lock"]:
+                        await ws.send_str(json.dumps({
+                            "t": "curimg", "id": ci, "hx": img["hx"], "hy": img["hy"],
+                            "w": img["w"], "h": img["h"],
+                            "png": base64.b64encode(img["png"]).decode()}))
+            try:
+                held = left_button_down()
+            except Exception:
+                held = False
+            key = (tuple(p) if p else None, state.get("ack", 0), shape, held, ci)
             if key == last:
                 continue
             last = key
             async with state["lock"]:
                 await ws.send_str(json.dumps({"t": "cur", "p": p, "ack": state.get("ack", 0),
-                                              "c": shape}))
+                                              "c": shape, "b": 1 if held else 0, "ci": ci}))
     except (ConnectionResetError, asyncio.CancelledError):
         pass
 
@@ -955,6 +1318,8 @@ def handle(m, state, pressed):
             kb.type(s[:2000])
     elif t == "release":
         release_all(pressed)
+    elif t == "stats":
+        state["stats"] = bool(m.get("on"))
     elif t == "key":  # ブラウザ側が画面全体を欲しがったとき
         state["force"] = True
     elif t == "cfg":
@@ -966,6 +1331,8 @@ def handle(m, state, pressed):
             state["mon"] = mon
         if "cursor" in m:
             state["cursor"] = bool(m["cursor"])
+        if m.get("codec") in ("h264", "jpeg"):
+            state["codec"] = m["codec"]
         state["force"] = True
 
 
@@ -989,11 +1356,13 @@ async def ws_handler(request):
     await ws.send_str(info_message())
     state = {"scale": 0.75, "quality": 65, "mon": min(MONITOR_INDEX, len(MONITORS) - 1),
              "cursor": True, "lock": asyncio.Lock(), "fps": FPS,
+             "st": {"frames": 0, "bytes": 0, "enc": 0.0},
              # 接続ごとに専用のスレッドで撮影・圧縮する（複数台で見ても遅くならないように）
              "exec": ThreadPoolExecutor(max_workers=1)}
     pressed = {}
     task = asyncio.create_task(sender(ws, state))
     cur_task = asyncio.create_task(cursor_sender(ws, state))
+    stats_task = asyncio.create_task(stats_sender(ws, state))
     try:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
@@ -1002,6 +1371,9 @@ async def ws_handler(request):
                 m = json.loads(msg.data)
                 if m.get("t") == "audio":
                     await set_audio(ws, state, bool(m.get("on")))
+                elif m.get("t") == "ping":  # 往復の時間を測るため、そのまま返す
+                    async with state["lock"]:
+                        await ws.send_str(json.dumps({"t": "pong", "ts": m.get("ts")}))
                 elif m.get("t") == "restart_server":
                     # 終了コード 3 で終わると、start.bat がもう一度起動する
                     print(f"{peer} からの操作でサーバーを再起動します")
@@ -1020,6 +1392,7 @@ async def ws_handler(request):
     finally:
         task.cancel()
         cur_task.cancel()
+        stats_task.cancel()
         try:
             await asyncio.wait_for(task, 2)
         except BaseException:
@@ -1072,6 +1445,10 @@ body.sub #c{cursor:none}
 #bar button.on{background:#2a6;border-color:#2a6}
 #tools{display:flex;gap:6px}
 #tools.hide{display:none}
+#stats{position:fixed;left:8px;top:40px;z-index:4;display:none;background:#000c;color:#9f9;
+  font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;padding:6px 9px;border-radius:6px;
+  white-space:pre;pointer-events:none}
+#stats.show{display:block}
 #menu{position:fixed;right:10px;bottom:calc(60px + env(safe-area-inset-bottom));z-index:3;
   display:none;flex-direction:column;gap:4px;background:#1b1b1bf0;border:1px solid #555;
   border-radius:10px;padding:6px;
@@ -1132,9 +1509,12 @@ body.sub #c{cursor:none}
   </div>
   <button id="tg" title="ツールバーを隠す">▾</button>
 </div>
+<div id="stats"></div>
 <div id="menu">
   <button data-keys="Meta,Shift,s">スクリーンショット（範囲を選ぶ）</button>
   <button data-keys="Meta,PrintScreen">スクリーンショット（全体を PC に保存）</button>
+  <button id="codecbtn">映像の方式：自動（H.264）</button>
+  <button id="statsbtn">統計を表示</button>
   <button id="submode">サブディスプレイモード</button>
   <button id="saveimg">この画面をこの端末に画像で保存</button>
   <button data-keys="Escape">Esc キー</button>
@@ -1173,8 +1553,159 @@ let frameParts = [];
 // 受け取った映像を描きためておく画面（ここに全体や変わったマス目を上書きしていく）
 const fb = document.createElement("canvas"), fbx = fb.getContext("2d");
 let videoQueue = Promise.resolve();
+// ---------- H.264 の再生（ブラウザの WebCodecs を使う） ----------
+let h264Ok = false, serverH264 = false, codecPref = "auto";
+try { codecPref = localStorage.getItem("rd_codec") || "auto"; } catch(_) {}
+if (typeof VideoDecoder !== "undefined") {
+  VideoDecoder.isConfigSupported({codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080})
+    .then(r => { h264Ok = !!r.supported; sendCfg(); }).catch(() => {});
+} else if (!window.isSecureContext) {
+  // H.264 の再生（WebCodecs）は、https の安全な接続のページでしか使えない
+  setTimeout(() => showStatus(
+    "http で開いているため H.264 が使えず、JPEG で表示しています。" +
+    "https の URL で開くか、ブラウザの設定でこのアドレスを安全扱いにすると軽くなります（README 参照）", 8000), 2500);
+}
+// ブラウザが「対応している」と答えても、実際には再生できないことがある（Linux の Firefox など）。
+// H.264 で映像が一度も映らない・エラーが続くときは、このページを開いている間だけ JPEG に戻す。
+let h264Broken = false, h264Errors = 0, h264Watch = null, h264Shown = false;
+// まずはブラウザ任せ（GPU があれば GPU）で再生し、失敗したら CPU だけで再生し直す
+let hwPref = "no-preference";
+function retryInSoftware(why){
+  if (hwPref === "prefer-software") return false;
+  console.warn("H.264 の再生に失敗したので、CPU で再生し直します:", why);
+  hwPref = "prefer-software";
+  try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
+  vdec = null; needKey = true; h264Errors = 0; decStart.length = 0;
+  requestKey();
+  return true;
+}
+const wantH264 = () => h264Ok && serverH264 && codecPref !== "jpeg" && !h264Broken;
+function giveUpH264(why){
+  if (h264Broken) return;
+  h264Broken = true;
+  console.warn("H.264 をやめて JPEG にします:", why);
+  try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
+  vdec = null;
+  showStatus("このブラウザでは H.264 を再生できなかったため、JPEG に切り替えました（" + (why || "理由不明") + "）", 8000);
+  sendCfg();
+}
+let vdec = null, vdecCodec = "", vdecW = 0, vdecH = 0, vdecDesc = "", needKey = true, lastKeyReq = 0, vts = 0;
+const decStart = [];
+function requestKey(){
+  const now = performance.now();
+  if (now - lastKeyReq > 500) { lastKeyReq = now; send({t:"key"}); }
+}
+// Annex B（00 00 01 区切り）の NAL を取り出す
+function nalUnits(u8){
+  const out = [];
+  let i = 0, start = -1;
+  while (i + 2 < u8.length) {
+    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) {
+      if (start >= 0) {
+        let end = i;
+        if (end > start && u8[end - 1] === 0) end--;  // 00 00 00 01 の先頭の 0
+        out.push(u8.subarray(start, end));
+      }
+      i += 3; start = i;
+    } else i++;
+  }
+  if (start >= 0 && start < u8.length) out.push(u8.subarray(start));
+  return out;
+}
+// どのブラウザでも再生できる AVCC 形式（長さ＋NAL）に作り直す。SPS / PPS は設定（description）に入れる
+function toAvcc(nals){
+  const body = nals.filter(n => { const t = n[0] & 0x1F; return t !== 7 && t !== 8; });
+  let len = 0; for (const n of body) len += 4 + n.length;
+  const out = new Uint8Array(len); let o = 0;
+  for (const n of body) {
+    out[o] = n.length >>> 24; out[o + 1] = (n.length >>> 16) & 255; out[o + 2] = (n.length >>> 8) & 255; out[o + 3] = n.length & 255;
+    out.set(n, o + 4); o += 4 + n.length;
+  }
+  return out;
+}
+function avcDescription(sps, pps){
+  const d = new Uint8Array(11 + sps.length + pps.length);
+  d.set([1, sps[1], sps[2], sps[3], 0xFF, 0xE1, sps.length >> 8, sps.length & 255], 0);
+  d.set(sps, 8);
+  let o = 8 + sps.length;
+  d.set([1, pps.length >> 8, pps.length & 255], o);
+  d.set(pps, o + 3);
+  return d;
+}
+function spsCodec(u8){
+  // SPS（NAL の種類 7）から "avc1.PPCCLL" を作る
+  for (let i = 0; i + 4 < u8.length; i++) {
+    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1 && (u8[i + 3] & 0x1F) === 7) {
+      const h = v => v.toString(16).padStart(2, "0");
+      return "avc1." + h(u8[i + 4]) + h(u8[i + 5]) + h(u8[i + 6]);
+    }
+  }
+  return null;
+}
+function onVideoFrame(f){
+  h264Shown = true; h264Errors = 0;
+  if (fb.width !== f.displayWidth || fb.height !== f.displayHeight) { fb.width = f.displayWidth; fb.height = f.displayHeight; }
+  fbx.drawImage(f, 0, 0);
+  f.close();
+  frame = fb;
+  requestDraw();
+  const t0 = decStart.shift();
+  stat.frames++; if (t0 !== undefined) stat.decMs += performance.now() - t0;
+}
+function applyH264(buf){
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const key = buf[1] === 1, W = dv.getUint16(2, true), H = dv.getUint16(4, true);
+  const nals = nalUnits(buf.subarray(6));
+  const data = toAvcc(nals);
+  if (key) {
+    const sps = nals.find(n => (n[0] & 0x1F) === 7), pps = nals.find(n => (n[0] & 0x1F) === 8);
+    if (!sps || !pps) { needKey = true; requestKey(); return; }
+    const h = v => v.toString(16).padStart(2, "0");
+    const codec = "avc1." + h(sps[1]) + h(sps[2]) + h(sps[3]);
+    const desc = avcDescription(sps, pps);
+    const descKey = Array.from(desc).join(",");
+    if (!vdec || vdec.state === "closed" || codec !== vdecCodec || W !== vdecW || H !== vdecH || descKey !== vdecDesc) {
+      try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
+      vdec = new VideoDecoder({
+        output: onVideoFrame,
+        error: e => {
+          console.error(e, "(hardwareAcceleration:", hwPref + ")");
+          needKey = true; decStart.length = 0;
+          if (retryInSoftware(e && e.message)) return;
+          if (++h264Errors >= 3) giveUpH264(e && e.message); else requestKey();
+        },
+      });
+      vdec.configure({codec, codedWidth: W, codedHeight: H, description: desc, optimizeForLatency: true,
+                      hardwareAcceleration: hwPref});
+      vdecCodec = codec; vdecW = W; vdecH = H; vdecDesc = descKey;
+      // 最初のキーフレームから 4 秒たっても 1 枚も映らなければ、H.264 はあきらめる
+      if (!h264Shown) {
+        clearTimeout(h264Watch);
+        h264Watch = setTimeout(() => {
+          if (h264Shown) return;
+          if (!retryInSoftware("4 秒たっても映らない")) giveUpH264("4 秒たっても映らない");
+        }, 4000);
+      }
+    }
+    needKey = false;
+  }
+  if (needKey || !vdec || vdec.state !== "configured") { requestKey(); return; }
+  // 再生が追いつかずにたまってきたら、次のキーフレームまで飛ばして遅れを取り戻す
+  if (vdec.decodeQueueSize > 6 && !key) { needKey = true; requestKey(); return; }
+  vts += 33333;
+  decStart.push(performance.now());
+  try {
+    vdec.decode(new EncodedVideoChunk({type: key ? "key" : "delta", timestamp: vts, data}));
+  } catch (e) {
+    console.error(e); needKey = true;
+    if (retryInSoftware(e && e.message)) return;
+    if (++h264Errors >= 3) giveUpH264(e && e.message); else requestKey();
+  }
+}
 async function applyVideo(buf){
+  const tDec = performance.now();
   const kind = buf[0];
+  if (kind === 0x12) { applyH264(buf); return; }  // H.264 は別の道（動画用の部品で再生）
   if (kind === 0x10) {            // 画面全体
     const bmp = await createImageBitmap(new Blob([buf.subarray(1)], {type:"image/jpeg"}));
     if (fb.width !== bmp.width || fb.height !== bmp.height) { fb.width = bmp.width; fb.height = bmp.height; }
@@ -1197,6 +1728,7 @@ async function applyVideo(buf){
   } else return;
   frame = fb;
   requestDraw();
+  stat.frames++; stat.decMs += performance.now() - tDec;  // 画像を開いて描きためるまでの時間
 }
 let ws = null, frame = null, rect = {x:0, y:0, w:1, h:1};
 let recv = 0, shown = 0, rightNext = false, opened = false;
@@ -1242,7 +1774,28 @@ function draw(){
 }
 
 // ---------- カーソル（ブラウザ側で描く） ----------
-let curP = null, curAck = 0, pendingMoves = [], drawQueued = false, curShape = "default";
+let curP = null, curAck = 0, pendingMoves = [], drawQueued = false, curShape = "default", curHeld = false;
+// PC から届いた Windows のカーソルの本物の画像（番号 -> 画像と、指している点）
+const curImgs = {};
+let curImg = null;
+function onCursorImage(m){
+  const bin = atob(m.png), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  const entry = {hx: m.hx, hy: m.hy, w: m.w, h: m.h, url: "data:image/png;base64," + m.png, bmp: null};
+  curImgs[m.id] = entry;
+  createImageBitmap(new Blob([u8], {type: "image/png"})).then(b => {
+    entry.bmp = b;
+    if (curImg === m.id) { applyCssCursor(); requestCursor(); }
+  });
+}
+// 手元のカーソルの見た目（Chrome の普段のモード）も Windows のカーソル画像にする
+const cssCursor = () => {
+  const fallback = curShape === "custom" ? "default" : curShape;
+  const ci = curImgs[curImg];
+  if (ci && ci.w <= 128 && ci.h <= 128) return `url(${ci.url}) ${ci.hx} ${ci.hy}, ${fallback === "none" ? "default" : fallback}`;
+  return fallback;
+};
+function applyCssCursor(){ if (!relMode && !subMode) cv.style.cursor = cssCursor(); }
 function requestDraw(){
   if (drawQueued) return;
   drawQueued = true;
@@ -1259,11 +1812,12 @@ function requestCursor(){  // カーソルの層だけを描き直す（軽い�
   requestAnimationFrame(() => { curQueued = false; drawCursorLayer(); });
 }
 function onCursor(m){
-  curP = m.p; curAck = m.ack || 0;
-  if (m.c && m.c !== curShape) {
-    curShape = m.c;
+  curP = m.p; curAck = m.ack || 0; curHeld = !!m.b;
+  const ci = m.ci ?? null;
+  if ((m.c && m.c !== curShape) || ci !== curImg) {
+    curShape = m.c || curShape; curImg = ci;
     // Chrome の普段のモードは、手元のカーソルの形を PC に合わせる
-    if (!relMode && !subMode) cv.style.cursor = curShape;
+    if (!relMode && !subMode) cv.style.cursor = cssCursor();
   }
   pendingMoves = pendingMoves.filter(v => v.s > curAck);
   requestCursor();
@@ -1334,6 +1888,17 @@ function drawCursor(d){
   const sx = (rect.x + x * rect.w) * d, sy = (rect.y + y * rect.h) * d;
   const k = Math.max(0.9, rect.h / 900) * d;
   if (curShape === "none") return;
+  // 掴んでいる間や特別なカーソルのときは、Windows が映像にカーソルを描き込むことがあるので、
+  // 2 つ重ならないようにこちらでは描かない
+  if (curHeld) return;
+  // Windows の本物のカーソル画像があれば、それをそのまま描く
+  const ci = curImgs[curImg];
+  if (ci && ci.bmp && m) {
+    const k = rect.w / m.w * d;  // PC の 1 ピクセル → この画面のピクセル
+    cctx.drawImage(ci.bmp, sx - ci.hx * k, sy - ci.hy * k, ci.w * k, ci.h * k);
+    return;
+  }
+  if (curShape === "custom") return;
   if (drawShape(curShape, sx, sy, k)) return;
   cctx.beginPath();
   ARROW.forEach(([px, py], i) => i ? cctx.lineTo(sx + px * k, sy + py * k) : cctx.moveTo(sx + px * k, sy + py * k));
@@ -1353,13 +1918,14 @@ function sendCfg(){
   // タッチ端末と「またぐ」モードでは、映像にカーソルを描き込む
   const fps = Number(document.getElementById("fps").value);
   // カーソルはブラウザ側で描くので、映像には描き込まない
-  const o = {t:"cfg", scale, quality, fps, cursor: false};
+  const o = {t:"cfg", scale, quality, fps, cursor: false, codec: wantH264() ? "h264" : "jpeg"};
   if (monSel.value !== "") o.mon = Number(monSel.value);
   send(o);
 }
 function setupMonitors(info){
   const list = info.monitors || [];
   monitors = list;
+  serverH264 = !!info.h264;
   monSel.innerHTML = "";
   list.forEach((m, i) => {
     if (i === 0 && list.length <= 2) return;  // モニター 1 枚なら「すべて」は不要
@@ -1389,9 +1955,16 @@ function connect(){
     if (audioOn) send({t:"audio", on:true});
   };
   ws.onmessage = async e => {
+    stat.bytes += typeof e.data === "string" ? e.data.length : e.data.byteLength;
     if (typeof e.data === "string") {
       const m = JSON.parse(e.data);
       if (m.t === "cur") onCursor(m);
+      else if (m.t === "stats") { stat.server = m; }
+      else if (m.t === "codec" && m.name === "jpeg") {
+        serverH264 = false; showStatus("H.264 が使えないため、JPEG で送ります", 3000);
+      }
+      else if (m.t === "pong") { stat.rtt = performance.now() - m.ts; }
+      else if (m.t === "curimg") onCursorImage(m);
       else if (m.t === "auth_required") {
         authed = false;
         if (savedPin) send({t:"auth", pin: savedPin}); else showLock();
@@ -1404,6 +1977,7 @@ function connect(){
       }
       else if (m.t === "info") {
         authed = true; setupMonitors(m);
+        if (statsOn) send({t:"stats", on:true});
         if (audioOn) send({t:"audio", on:true});
       }
       else if (m.t === "blocked") showStatus("PC がロック画面や確認画面になっているため映せません。PC 側で解除すると自動で戻ります");
@@ -1492,7 +2066,7 @@ function flushRel(){
   }
 }
 cv.addEventListener("mousemove", e => {
-  if (subMode) return;  // サブディスプレイモードでは、この端末からは操作しない
+  if (subMode) { showLocalCursor(); return; }  // サブディスプレイモードでは、この端末からは操作しない
   if (relMode) {
     if (!locked()) return;
     const k = relScale();
@@ -1731,7 +2305,15 @@ document.getElementById("saveimg").addEventListener("click", () => {
 // ---------- サブディスプレイモード ----------
 // PC の画面を映すだけの端末にする：PC のカーソルを描き、この端末からの操作は送らず、
 // ツールバーを隠し、画面が消えないようにする。画面をタップ／クリックするとツールバーが少し出る。
-let subMode = false, wakeLock = null, peekTimer = null;
+let subMode = false, wakeLock = null, peekTimer = null, localCurTimer = null;
+// サブディスプレイモードでも、この端末のマウスを動かしたときは手元のカーソルを出し、
+// しばらく動かさなければ消す
+const LOCAL_CURSOR_HIDE_MS = 3000;
+function showLocalCursor(){
+  cv.style.cursor = "default";
+  clearTimeout(localCurTimer);
+  localCurTimer = setTimeout(() => { if (subMode) cv.style.cursor = "none"; }, LOCAL_CURSOR_HIDE_MS);
+}
 function peekBar(){
   document.body.classList.add("peek");
   clearTimeout(peekTimer);
@@ -1765,7 +2347,7 @@ async function setSubMode(on, fromClick){
   } else {
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     document.body.classList.remove("peek");
-    cv.style.cursor = curShape;
+    cv.style.cursor = cssCursor();
     showStatus("サブディスプレイモードを終了しました", 1500);
   }
   requestDraw();
@@ -1773,6 +2355,51 @@ async function setSubMode(on, fromClick){
 document.getElementById("submode").addEventListener("click", () => {
   menu.classList.remove("show");
   setSubMode(!subMode, true);
+});
+// ---------- 統計表示（どこで時間がかかっているかを見る） ----------
+const stat = {frames: 0, decMs: 0, bytes: 0, rtt: null, server: null};
+let statsOn = false, statsTimer = null;
+const statsEl = document.getElementById("stats"), statsBtn = document.getElementById("statsbtn");
+function setStats(on){
+  statsOn = on;
+  statsEl.classList.toggle("show", on);
+  statsBtn.textContent = on ? "統計を隠す" : "統計を表示";
+  try { localStorage.setItem("rd_stats", on ? "1" : "0"); } catch(_) {}
+  send({t:"stats", on});
+  clearInterval(statsTimer);
+  if (!on) return;
+  stat.frames = stat.decMs = stat.bytes = 0;
+  statsTimer = setInterval(() => {
+    send({t:"ping", ts: performance.now()});
+    const sv = stat.server || {};
+    const dec = stat.frames ? (stat.decMs / stat.frames).toFixed(1) : "-";
+    statsEl.textContent =
+      "この端末\n" +
+      `  表示 ${stat.frames} fps   ${String(sv.codec || "").startsWith("H.264") ? "再生の遅れ" : "描画"} ${dec} ms\n` +
+      `  受信 ${Math.round(stat.bytes * 8 / 1000)} kbps\n` +
+      "通信\n" +
+      `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
+      "Windows\n" +
+      `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
+      `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
+      `  圧縮 ${sv.enc_ms ?? "-"} ms   送信量 ${sv.kbps ?? "-"} kbps`;
+    stat.frames = stat.decMs = stat.bytes = 0;
+  }, 1000);
+}
+statsBtn.addEventListener("click", () => { menu.classList.remove("show"); setStats(!statsOn); });
+const codecBtn = document.getElementById("codecbtn");
+function updCodecBtn(){ codecBtn.textContent = codecPref === "jpeg" ? "映像の方式：JPEG" : "映像の方式：自動（H.264）"; }
+updCodecBtn();
+codecBtn.addEventListener("click", () => {
+  menu.classList.remove("show");
+  codecPref = codecPref === "jpeg" ? "auto" : "jpeg";
+  if (codecPref === "auto") { h264Broken = false; h264Errors = 0; h264Shown = false; hwPref = "no-preference"; }
+  try { localStorage.setItem("rd_codec", codecPref); } catch(_) {}
+  updCodecBtn();
+  needKey = true;
+  sendCfg();
+  showStatus(codecPref === "jpeg" ? "JPEG で送ります"
+    : (h264Ok ? "H.264 で送ります" : "このブラウザは H.264 の再生に対応していないため、JPEG のままです"), 2500);
 });
 let quitting = false, manualClose = false;
 // ホーム画面に追加したときは Safari の再読み込みボタンがないので、ここから再読み込みできるようにする
@@ -1865,7 +2492,7 @@ if (!matchMedia("(any-pointer: fine)").matches) relBtn.style.display = "none";
 relBtn.addEventListener("click", () => {
   relMode = !relMode;
   relBtn.classList.toggle("on", relMode);
-  if (!relMode) cv.style.cursor = curShape;
+  if (!relMode) cv.style.cursor = cssCursor();
   if (!relMode && locked()) document.exitPointerLock();
   if (!relMode) leaveKeyLock();
   if (relMode) showStatus("画面をクリックすると、マウスで画面をまたげます（Esc で解除）", 3000);
@@ -1894,6 +2521,7 @@ document.getElementById("tg").addEventListener("click", e => {
   tools.classList.toggle("hide");
   e.target.textContent = tools.classList.contains("hide") ? "▴" : "▾";
 });
+try { if (localStorage.getItem("rd_stats") === "1") setStats(true); } catch(_) {}
 // 前回サブディスプレイモードだった端末は、開いたときからサブディスプレイモードにする
 try { if (localStorage.getItem("rd_sub") === "1") setSubMode(true, false); } catch(_) {}
 </script>
@@ -1928,6 +2556,11 @@ def main():
         print(f"  [{i}] {label}: {m['width']}x{m['height']}{mark}")
     print(f" 最初のフレームレート: {FPS} fps（画面のメニューで変更できます）")
     print(" 撮影方式:", "GPU（使えないモニターは自動で CPU）" if USE_DX else "CPU（mss）")
+    print(" 映像の方式:", "H.264（対応していないブラウザには JPEG）" if av is not None
+          else "JPEG のみ（H.264 を使うには pip install av）")
+    if av is not None:
+        src = "（RD_H264 で指定）" if os.environ.get("RD_H264") else ""
+        print(" H.264 で試す順番" + src + ":", " → ".join(H264_ORDER))
     ts_name = fetch_tailscale_cert()
     try:
         ssl_ctx = make_ssl_context()

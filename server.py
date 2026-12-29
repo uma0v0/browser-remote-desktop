@@ -2317,7 +2317,17 @@ function showLocalCursor(){
 function peekBar(){
   document.body.classList.add("peek");
   clearTimeout(peekTimer);
-  peekTimer = setTimeout(() => { document.body.classList.remove("peek"); menu.classList.remove("show"); }, 5000);
+  peekTimer = setTimeout(() => {
+    // 「⋯」メニューを開いている間や、ツールバー・メニューの上にマウスがある間は隠さない
+    const bar = document.getElementById("bar");
+    if (menu.classList.contains("show") || bar.matches(":hover") || menu.matches(":hover")) { peekBar(); return; }
+    document.body.classList.remove("peek");
+  }, 5000);
+}
+// ツールバーやメニューを触るたびに、隠れるまでの時間を延ばす
+for (const id of ["bar", "menu"]) {
+  const el = document.getElementById(id);
+  for (const ev of ["pointerdown", "pointermove", "change"]) el.addEventListener(ev, () => { if (subMode) peekBar(); });
 }
 async function keepAwake(){
   if (!subMode || document.hidden) return;

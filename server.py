@@ -1460,6 +1460,16 @@ body.sub #c{cursor:none}
 #menu button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:8px;
   padding:10px 14px;font-size:15px;text-align:left}
 #menu button.danger{color:#f88;border-color:#733}
+/* 画面・画質・fps の選択。ブラウザ標準のプルダウンは、Linux の Chrome の全画面などで
+   一覧が出ないことがあるので、自前のメニューで選ぶ（元の select は隠して値だけ使う） */
+#bar select{display:none !important}
+#picker{position:fixed;right:10px;bottom:calc(60px + env(safe-area-inset-bottom));z-index:3;
+  display:none;flex-direction:column;gap:4px;background:#1b1b1bf0;border:1px solid #555;
+  border-radius:10px;padding:6px;max-height:calc(100dvh - 80px);overflow-y:auto}
+#picker.show{display:flex}
+#picker button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:8px;
+  padding:10px 14px;font-size:15px;text-align:left;flex:0 0 auto}
+#picker button.cur{background:#2a6;border-color:#2a6}
 #paused{position:fixed;inset:0;z-index:5;background:#111;display:none;flex-direction:column;
   align-items:center;justify-content:center;gap:16px;color:#ccc;font-size:16px}
 #paused.show{display:flex}
@@ -1914,6 +1924,7 @@ const monSel = document.getElementById("mon");
 const isTouch = navigator.maxTouchPoints > 0 || matchMedia("(pointer: coarse)").matches;
 let monitors = [], relMode = false;
 function sendCfg(){
+  if (typeof refreshPickers === "function") refreshPickers();
   const [scale, quality] = document.getElementById("q").value.split(",").map(Number);
   // タッチ端末と「またぐ」モードでは、映像にカーソルを描き込む
   const fps = Number(document.getElementById("fps").value);
@@ -2276,13 +2287,55 @@ kbBtn.addEventListener("click", () => {
   if (document.activeElement === kbd) kbd.blur(); else { resetKbd(); kbd.focus(); }
 });
 rcBtn.addEventListener("click", () => { rightNext = !rightNext; rcBtn.classList.toggle("on", rightNext); });
+// ---------- 画面・画質・fps の選択メニュー ----------
+const picker = document.createElement("div");
+picker.id = "picker";
+document.body.appendChild(picker);
+const pickers = [];
+function refreshPickers(){
+  for (const {sel, btn} of pickers) {
+    const o = sel.options[sel.selectedIndex];
+    btn.textContent = (o ? o.textContent : "-") + " ▴";
+    btn.style.display = sel.style.display === "none" || !sel.options.length ? "none" : "";
+  }
+}
+function openPicker(sel){
+  if (picker.classList.contains("show") && picker.dataset.for === sel.id) { picker.classList.remove("show"); return; }
+  menu.classList.remove("show");
+  picker.innerHTML = "";
+  picker.dataset.for = sel.id;
+  for (const o of sel.options) {
+    const b = document.createElement("button");
+    b.textContent = o.textContent;
+    if (o.value === sel.value) b.classList.add("cur");
+    b.addEventListener("click", () => {
+      picker.classList.remove("show");
+      if (sel.value !== o.value) { sel.value = o.value; sel.dispatchEvent(new Event("change")); }
+      refreshPickers();
+    });
+    picker.appendChild(b);
+  }
+  picker.classList.add("show");
+}
+for (const id of ["mon", "q", "fps"]) {
+  const sel = document.getElementById(id);
+  const btn = document.createElement("button");
+  btn.title = sel.title;
+  btn.addEventListener("click", e => { e.stopPropagation(); openPicker(sel); });
+  sel.parentNode.insertBefore(btn, sel);
+  pickers.push({sel, btn});
+  new MutationObserver(refreshPickers).observe(sel, {childList: true, attributes: true});
+}
+refreshPickers();
+
 // ---------- そのほかの操作メニュー ----------
 const menu = document.getElementById("menu");
 document.getElementById("more").addEventListener("click", e => {
+  picker.classList.remove("show");
   menu.classList.toggle("show"); e.stopPropagation();
 });
-cv.addEventListener("touchstart", () => menu.classList.remove("show"), {passive:true});
-cv.addEventListener("mousedown", () => menu.classList.remove("show"));
+cv.addEventListener("touchstart", () => { menu.classList.remove("show"); picker.classList.remove("show"); }, {passive:true});
+cv.addEventListener("mousedown", () => { menu.classList.remove("show"); picker.classList.remove("show"); });
 menu.querySelectorAll("button[data-keys]").forEach(b => b.addEventListener("click", () => {
   send({t:"combo", keys: b.dataset.keys.split(",")});
   menu.classList.remove("show");
@@ -2320,12 +2373,13 @@ function peekBar(){
   peekTimer = setTimeout(() => {
     // 「⋯」メニューを開いている間や、ツールバー・メニューの上にマウスがある間は隠さない
     const bar = document.getElementById("bar");
-    if (menu.classList.contains("show") || bar.matches(":hover") || menu.matches(":hover")) { peekBar(); return; }
+    if (menu.classList.contains("show") || picker.classList.contains("show") ||
+        bar.matches(":hover") || menu.matches(":hover") || picker.matches(":hover")) { peekBar(); return; }
     document.body.classList.remove("peek");
   }, 5000);
 }
 // ツールバーやメニューを触るたびに、隠れるまでの時間を延ばす
-for (const id of ["bar", "menu"]) {
+for (const id of ["bar", "menu", "picker"]) {
   const el = document.getElementById(id);
   for (const ev of ["pointerdown", "pointermove", "change"]) el.addEventListener(ev, () => { if (subMode) peekBar(); });
 }

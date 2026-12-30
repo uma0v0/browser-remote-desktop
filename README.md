@@ -46,9 +46,11 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 
 - 音は、どのブラウザでも 🔊 ボタンを一度押してからでないと鳴りません。
 - H.264 を再生できないブラウザでは、自動で JPEG に切り替わります（動作は少し重くなります）。
-- H.264 の再生（WebCodecs）は、ブラウザの決まりで https の安全な接続のページでしか使えません。`http://192.168.x.x` などで開くと JPEG になります。https の URL（Tailscale）で開くか、ブラウザの設定でそのアドレスを安全扱いにしてください。
-  - Firefox：`about:config` で `dom.securecontext.allowlist`（文字列）に、ポートなしのアドレス（例：`192.168.100.1`）をカンマ区切りで入れる
-  - Chrome / Edge：`chrome://flags/#unsafely-treat-insecure-origin-as-secure` に `http://192.168.100.1:8765,ws://192.168.100.1:8765` のように入れる
+- H.264 の再生（WebCodecs）は、ブラウザの決まりで https の安全な接続のページでしか使えません。`http://192.168.x.x` などで開くと JPEG になります。https の URL（Tailscale）で開くか、操作する側のブラウザの設定で、Windows PC のアドレスを安全扱いにしてください。
+  - 下の例の `<PCのIP>` は、サーバーを起動したときに黒い画面に表示される URL（`http://<PCのIP>:8765/?token=…`）の IP アドレスに置き換えてください（例：`192.168.1.10`）。ポート番号を変えている場合は `8765` も置き換えます。
+  - Firefox：`about:config` を開き、`dom.securecontext.allowlist`（なければ「文字列」で新しく作る）に `<PCのIP>` を入れる。ポート番号は付けない。複数あるときはカンマ区切り。入れたあと Firefox を再起動する
+  - Chrome / Edge：`chrome://flags/#unsafely-treat-insecure-origin-as-secure` を「Enabled」にし、入力欄に `http://<PCのIP>:8765,ws://<PCのIP>:8765` を入れて、「Relaunch」で再起動する
+  - 設定が効いたかは、そのページで F12 → コンソールに `isSecureContext` と入れて `true` になるかで確かめられます
 - 数年以上前のブラウザや、テレビ・ゲーム機・電子書籍リーダーなどの簡易的なブラウザでは、うまく動かないことがあります。
 
 **つなぎ方**

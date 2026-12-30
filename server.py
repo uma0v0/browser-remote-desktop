@@ -1898,9 +1898,10 @@ function drawCursor(d){
   const sx = (rect.x + x * rect.w) * d, sy = (rect.y + y * rect.h) * d;
   const k = Math.max(0.9, rect.h / 900) * d;
   if (curShape === "none") return;
-  // 掴んでいる間や特別なカーソルのときは、Windows が映像にカーソルを描き込むことがあるので、
-  // 2 つ重ならないようにこちらでは描かない
-  if (curHeld) return;
+  // ファイルなどを掴んでいる間（左ボタンを押していて、標準ではないアイコン付きのカーソル）は、
+  // Windows が映像にカーソルを描き込むので、2 つ重ならないようにこちらでは描かない。
+  // 文字の選択（I の字）やウィンドウの移動（矢印）は描き込まれないので、こちらで描く
+  if (curHeld && curShape === "custom") return;
   // Windows の本物のカーソル画像があれば、それをそのまま描く
   const ci = curImgs[curImg];
   if (ci && ci.bmp && m) {

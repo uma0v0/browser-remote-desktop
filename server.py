@@ -753,6 +753,7 @@ def info_message():
         "t": "info",
         "default": min(MONITOR_INDEX, len(MONITORS) - 1),
         "h264": av is not None,
+        "clip": CLIP_OK,
         "monitors": [{"w": m["width"], "h": m["height"], "l": m["left"], "t": m["top"]}
                      for m in MONITORS],
     })
@@ -1241,6 +1242,153 @@ async def set_audio(ws, state, on):
         state["audio_task"] = state["audio_q"] = None
 
 
+# ---------------- コピー＆ペーストの共有（文字だけ） ----------------
+CLIP_MAX = 300_000  # これより長い文字は共有しない（映像や操作が止まらないように）
+CLIP_EXEC = ThreadPoolExecutor(max_workers=1)
+CLIENTS = {}        # 認証の済んだ接続：ws -> state
+
+if sys.platform == "win32":
+    _cu = ctypes.WinDLL("user32", use_last_error=True)
+    _ck = ctypes.WinDLL("kernel32", use_last_error=True)
+    _cu.OpenClipboard.argtypes = [wintypes.HWND]
+    _cu.GetClipboardData.restype = wintypes.HANDLE
+    _cu.GetClipboardData.argtypes = [wintypes.UINT]
+    _cu.SetClipboardData.restype = wintypes.HANDLE
+    _cu.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _cu.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    _cu.RegisterClipboardFormatW.restype = wintypes.UINT
+    _cu.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    _cu.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    _cu.CreateWindowExW.restype = wintypes.HWND
+    _cu.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                    wintypes.DWORD] + [ctypes.c_int] * 4 + [
+                                    wintypes.HWND, wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p]
+    _cu.DestroyWindow.argtypes = [wintypes.HWND]
+    _ck.GlobalAlloc.restype = wintypes.HGLOBAL
+    _ck.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _ck.GlobalLock.restype = ctypes.c_void_p
+    _ck.GlobalSize.restype = ctypes.c_size_t
+    for _f in (_ck.GlobalLock, _ck.GlobalUnlock, _ck.GlobalFree, _ck.GlobalSize):
+        _f.argtypes = [wintypes.HGLOBAL]
+    CF_UNICODETEXT = 13
+    # パスワード管理アプリなどが「記録しないで」と付ける印。これが付いた内容は送らない
+    CLIP_PRIVATE = _cu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+
+    def clip_seq():
+        """クリップボードの中身が変わるたびに増える番号。"""
+        return _cu.GetClipboardSequenceNumber()
+
+    def _clip_open(hwnd):
+        for _ in range(15):  # ほかのアプリが使っている間は開けないので、少し待って試し直す
+            if _cu.OpenClipboard(hwnd):
+                return
+            time.sleep(0.02)
+        raise RuntimeError("ほかのアプリがクリップボードを使用中です")
+
+    def clip_read():
+        """クリップボードの文字を返す（文字がない・共有しない印がある場合は None）。"""
+        if not _cu.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        _clip_open(None)
+        try:
+            if _cu.IsClipboardFormatAvailable(CLIP_PRIVATE):
+                return None
+            h = _cu.GetClipboardData(CF_UNICODETEXT)
+            p = _ck.GlobalLock(h) if h else None
+            if not p:
+                return None
+            try:
+                raw = ctypes.string_at(p, _ck.GlobalSize(h) // 2 * 2)
+            finally:
+                _ck.GlobalUnlock(h)
+        finally:
+            _cu.CloseClipboard()
+        return raw.decode("utf-16-le", "replace").split("\0", 1)[0].replace("\r\n", "\n")
+
+    def clip_write(text):
+        """文字をクリップボードに入れ、入れた後の番号を返す。"""
+        text = text.replace("\0", "").replace("\r\n", "\n").replace("\n", "\r\n")
+        raw = text.encode("utf-16-le", "replace") + b"\0\0"
+        # 書き込みには持ち主のウィンドウが要るので、見えないものを一時的に作る（-3 = HWND_MESSAGE）
+        hwnd = _cu.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, wintypes.HWND(-3), None, None, None)
+        try:
+            _clip_open(hwnd)
+            try:
+                h = _ck.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+                p = _ck.GlobalLock(h) if h else None
+                if not p:
+                    raise MemoryError("メモリを確保できません")
+                ctypes.memmove(p, raw, len(raw))
+                _ck.GlobalUnlock(h)
+                _cu.EmptyClipboard()
+                if not _cu.SetClipboardData(CF_UNICODETEXT, h):
+                    _ck.GlobalFree(h)
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _cu.CloseClipboard()
+            return clip_seq()
+        finally:
+            if hwnd:
+                _cu.DestroyWindow(hwnd)
+    CLIP_OK = True
+else:
+    CLIP_OK = False
+
+
+CLIP_SEEN = None  # 最後に確認した（または自分で書き込んだ）番号
+
+
+async def clip_watcher():
+    """PC でコピーされたら、その文字を共有オンの端末に送る。"""
+    global CLIP_SEEN
+    loop = asyncio.get_running_loop()
+    CLIP_SEEN = clip_seq()
+    while True:
+        await asyncio.sleep(0.1)
+        try:
+            seq = clip_seq()
+            if seq == CLIP_SEEN:
+                continue
+            CLIP_SEEN = seq
+            targets = [(ws, st) for ws, st in CLIENTS.items() if st.get("clip")]
+            if not targets:
+                continue
+            text = await loop.run_in_executor(CLIP_EXEC, clip_read)
+            if CLIP_SEEN != seq:  # 読んでいる間に、端末側から新しい内容が届いた
+                continue
+            # 画像や共有しない内容（文字が None）でも「PC 側が新しくなった」ことは知らせる。
+            # 知らせないと、次の Ctrl+V で端末の古い文字に置き換わってしまう
+            big = bool(text) and len(text) > CLIP_MAX
+            msg = json.dumps({"t": "clip", "s": None if big else (text or None), "big": big})
+        except Exception as e:
+            print("クリップボードを読めませんでした:", e)
+            continue
+        for ws, st in targets:
+            try:
+                async with st["lock"]:
+                    await asyncio.wait_for(ws.send_str(msg), 5)
+            except Exception:
+                pass  # 切れかけの端末。ほかの端末には影響させない
+
+
+async def paste_from_client(m, ws, state, pressed):
+    """端末のクリップボードの文字を PC に入れてから、貼り付けのキーを押す。"""
+    global CLIP_SEEN
+    s = m.get("s")
+    if not (CLIP_OK and state.get("clip") and isinstance(s, str) and 0 < len(s) <= CLIP_MAX):
+        return
+    try:
+        CLIP_SEEN = await asyncio.get_running_loop().run_in_executor(CLIP_EXEC, clip_write, s)
+    except Exception as e:
+        # 古い中身を貼り付けてしまわないように、キーは押さない
+        print("クリップボードに書き込めませんでした:", e)
+        async with state["lock"]:
+            await ws.send_str(json.dumps({"t": "clip_err", "retry": True,
+                                          "msg": f"貼り付けできませんでした: {e}"}))
+        return
+    handle({"t": "kd", "key": m.get("key"), "code": m.get("code")}, state, pressed)
+
+
 # ---------------- 入力 ----------------
 def clamp01(v):
     try:
@@ -1318,6 +1466,8 @@ def handle(m, state, pressed):
             kb.type(s[:2000])
     elif t == "release":
         release_all(pressed)
+    elif t == "clipcfg":
+        state["clip"] = bool(m.get("on"))
     elif t == "stats":
         state["stats"] = bool(m.get("on"))
     elif t == "key":  # ブラウザ側が画面全体を欲しがったとき
@@ -1359,6 +1509,7 @@ async def ws_handler(request):
              "st": {"frames": 0, "bytes": 0, "enc": 0.0},
              # 接続ごとに専用のスレッドで撮影・圧縮する（複数台で見ても遅くならないように）
              "exec": ThreadPoolExecutor(max_workers=1)}
+    CLIENTS[ws] = state
     pressed = {}
     task = asyncio.create_task(sender(ws, state))
     cur_task = asyncio.create_task(cursor_sender(ws, state))
@@ -1371,6 +1522,8 @@ async def ws_handler(request):
                 m = json.loads(msg.data)
                 if m.get("t") == "audio":
                     await set_audio(ws, state, bool(m.get("on")))
+                elif m.get("t") == "paste":
+                    await paste_from_client(m, ws, state, pressed)
                 elif m.get("t") == "ping":  # 往復の時間を測るため、そのまま返す
                     async with state["lock"]:
                         await ws.send_str(json.dumps({"t": "pong", "ts": m.get("ts")}))
@@ -1390,6 +1543,7 @@ async def ws_handler(request):
             except Exception as e:
                 print("入力エラー:", e)
     finally:
+        CLIENTS.pop(ws, None)
         task.cancel()
         cur_task.cancel()
         stats_task.cancel()
@@ -1523,6 +1677,7 @@ body.sub #c{cursor:none}
 <div id="menu">
   <button data-keys="Meta,Shift,s">スクリーンショット（範囲を選ぶ）</button>
   <button data-keys="Meta,PrintScreen">スクリーンショット（全体を PC に保存）</button>
+  <button id="clipbtn">コピペの共有：オン</button>
   <button id="codecbtn">映像の方式：自動（H.264）</button>
   <button id="statsbtn">統計を表示</button>
   <button id="submode">サブディスプレイモード</button>
@@ -1989,11 +2144,17 @@ function connect(){
       }
       else if (m.t === "info") {
         authed = true; setupMonitors(m);
+        serverClip = !!m.clip; sendClipCfg();
         if (statsOn) send({t:"stats", on:true});
         if (audioOn) send({t:"audio", on:true});
       }
       else if (m.t === "blocked") showStatus("PC がロック画面や確認画面になっているため映せません。PC 側で解除すると自動で戻ります");
       else if (m.t === "unblocked") showStatus("映像が戻りました", 1500);
+      else if (m.t === "clip") onHostClip(m);
+      else if (m.t === "clip_err") {
+        if (m.retry) { lastLocal = null; localMaybeNew = true; }  // もう一度 Ctrl+V すれば送り直す
+        showStatus(m.msg, 4000);
+      }
       else if (m.t === "restarting") showStatus("再起動しています…");
       else if (m.t === "bye") { quitting = true; showStatus("サーバーを終了しました"); }
       else if (m.t === "audio") { aFmt = m; nextT = 0; }
@@ -2238,6 +2399,92 @@ function touchEnd(e, cancelled){
 cv.addEventListener("touchend", e => touchEnd(e, false), {passive:false});
 cv.addEventListener("touchcancel", e => touchEnd(e, true), {passive:false});
 
+// ---------- コピー＆ペーストの共有（文字だけ） ----------
+// http のページでは navigator.clipboard が使えないので、ブラウザの「貼り付け」イベントと
+// execCommand("copy") を使う（どちらも http でも動く）。
+let serverClip = false, clipOn = true;
+let hostClip = null;       // PC でコピーされたが、まだこの端末のクリップボードに入れられていない文字
+let lastLocal = null;      // この端末のクリップボードの、最後に確認した中身
+let localMaybeNew = true;  // この端末で新しくコピーされた可能性があるか（ほかのウィンドウに移ったら true）
+let pasteWait = null;      // Ctrl+V を押して、ブラウザから中身が届くのを待っている間のキー操作
+try { clipOn = localStorage.getItem("rd_clip") !== "0"; } catch(_) {}
+const normNL = s => s.replace(/\r\n/g, "\n");
+const clipActive = () => serverClip && clipOn && !subMode;
+const clipBtn = document.getElementById("clipbtn");
+function sendClipCfg(){
+  clipBtn.style.display = serverClip ? "" : "none";
+  clipBtn.textContent = "コピペの共有：" + (clipOn ? "オン" : "オフ");
+  if (serverClip) send({t:"clipcfg", on: clipActive()});
+}
+clipBtn.addEventListener("click", () => {
+  document.getElementById("menu").classList.remove("show");
+  clipOn = !clipOn; hostClip = null; localMaybeNew = true;
+  try { localStorage.setItem("rd_clip", clipOn ? "1" : "0"); } catch(_) {}
+  sendClipCfg();
+  showStatus(clipOn ? "この端末と PC でコピーした文字を共有します" : "コピペの共有をオフにしました", 2500);
+});
+function onHostClip(m){
+  if (!clipActive()) return;
+  hostClip = m.s; localMaybeNew = false;  // PC 側のほうが新しい（画像などのときは m.s が null）
+  if (m.big) showStatus("PC でコピーした文字が長すぎるため、この端末には共有しませんでした", 4000);
+  writeLocalClip();
+}
+function writeLocalClip(){
+  if (hostClip === null || !document.hasFocus()) return;
+  const text = hostClip;
+  const done = () => { if (hostClip === text) { hostClip = null; lastLocal = text; } };
+  if (document.activeElement !== kbd) {  // 文字入力中は、キーボードが閉じてしまうので触らない
+    const prev = document.activeElement, ta = document.createElement("textarea");
+    ta.value = text; ta.readOnly = true;
+    ta.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px";
+    document.body.appendChild(ta);
+    let ok = false;
+    try { ta.focus({preventScroll: true}); ta.select(); ok = document.execCommand("copy"); } catch(_) {}
+    ta.remove();
+    if (prev && prev !== document.body && prev.focus) prev.focus({preventScroll: true});
+    if (ok) { done(); return; }
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+}
+// ブラウザは、操作の直後にしかコピーを許さない。入れられなかった分は、次の操作のときに入れる
+for (const n of ["mousedown", "mouseup", "keydown", "keyup", "touchend"])
+  addEventListener(n, () => { if (hostClip !== null) writeLocalClip(); }, {capture: true, passive: true});
+addEventListener("blur", () => { localMaybeNew = true; });
+
+// 貼り付けの中身を待っている間は、キー操作の順番が入れ替わらないようにためておく
+function sendKey(o){ if (pasteWait) pasteWait.queue.push(o); else send(o); }
+function isPasteKey(e){
+  if (e.altKey || e.metaKey) return false;
+  return (e.ctrlKey && e.code === "KeyV") || (e.shiftKey && !e.ctrlKey && e.key === "Insert");
+}
+function finishPaste(text){
+  const w = pasteWait;
+  if (!w) return;
+  pasteWait = null; clearTimeout(w.timer);
+  const key = {key: w.key, code: w.code};
+  const s = text ? normNL(text) : "";
+  let first = {t:"kd", ...key};
+  if (s) {
+    // PC でコピーした後に、この端末の古い中身で上書きしてしまわないようにする
+    const fresh = localMaybeNew && hostClip === null && s !== lastLocal;
+    if (fresh && (s.length > 300000 || new Blob([JSON.stringify(s)]).size > 900000)) {
+      first = null;
+      showStatus("コピーした文字が長すぎるため、貼り付けできません", 4000);
+    } else {
+      if (fresh) first = {t:"paste", s, ...key};
+      lastLocal = s;
+    }
+    localMaybeNew = false;
+  }
+  if (first) send(first);
+  w.queue.forEach(send);
+}
+document.addEventListener("paste", e => {
+  if (!pasteWait) return;  // 文字入力欄への貼り付けや、Linux の中クリック貼り付け
+  e.preventDefault();
+  finishPaste(e.clipboardData ? e.clipboardData.getData("text/plain") : "");
+});
+
 // ---------- キーボード（そのまま転送） ----------
 addEventListener("keydown", e => {
   if (lockEl.classList.contains("show")) {
@@ -2248,17 +2495,22 @@ addEventListener("keydown", e => {
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
   if (subMode) return;
   if (e.isComposing || e.key === "Process" || e.key === "Unidentified") return;
-  e.preventDefault(); send({t:"kd", key:e.key, code:e.code});
+  if (clipActive() && isPasteKey(e) && !e.repeat && !pasteWait) {
+    // preventDefault しないと、ブラウザが「貼り付け」イベントで中身を渡してくれる
+    pasteWait = {key: e.key, code: e.code, queue: [], timer: setTimeout(() => finishPaste(""), 300)};
+    return;
+  }
+  e.preventDefault(); sendKey({t:"kd", key:e.key, code:e.code});
 });
 addEventListener("keyup", e => {
   if (lockEl.classList.contains("show")) return;
   if (subMode) return;
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
   if (e.key === "Process" || e.key === "Unidentified") return;
-  e.preventDefault(); send({t:"ku", key:e.key, code:e.code});
+  e.preventDefault(); sendKey({t:"ku", key:e.key, code:e.code});
 });
-addEventListener("blur", () => send({t:"release"}));
-document.addEventListener("visibilitychange", () => { if (document.hidden) send({t:"release"}); });
+addEventListener("blur", () => sendKey({t:"release"}));
+document.addEventListener("visibilitychange", () => { if (document.hidden) sendKey({t:"release"}); });
 
 // ---------- 文字入力モード（iPad のソフトキーボードや手元の日本語入力） ----------
 const SENT = "\u200b";
@@ -2395,6 +2647,7 @@ async function keepAwake(){
 document.addEventListener("visibilitychange", () => { if (subMode && !document.hidden) keepAwake(); });
 async function setSubMode(on, fromClick){
   subMode = on;
+  sendClipCfg();
   document.body.classList.toggle("sub", on);
   document.getElementById("submode").classList.toggle("on", on);
   document.getElementById("submode").textContent = on ? "サブディスプレイモードを終了" : "サブディスプレイモード";
@@ -2604,9 +2857,13 @@ def main():
 
     async def start_bg(app):
         app["watcher"] = asyncio.create_task(monitor_watcher())
+        if CLIP_OK:
+            app["clip"] = asyncio.create_task(clip_watcher())
 
     async def stop_bg(app):
         app["watcher"].cancel()
+        if "clip" in app:
+            app["clip"].cancel()
 
     app.on_startup.append(start_bg)
     app.on_cleanup.append(stop_bg)

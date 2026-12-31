@@ -1,7 +1,7 @@
 """
-ブラウザ用リモートデスクトップ（Windows 側で動かすサーバー）
+ブラウザ用リモートデスクトップ（操作される Windows / Linux Mint の PC で動かすサーバー）
 
-起動:  python server.py
+起動:  start.bat（Windows） / start.sh（Linux Mint）
 表示された URL を Chrome や iPad の Safari で開くと、この PC を操作できます。
 
 環境変数（任意）:
@@ -40,10 +40,16 @@ import mss
 from aiohttp import WSMsgType, web
 import numpy as np
 from PIL import Image
-from pynput.keyboard import Controller as KeyController
-from pynput.keyboard import Key, KeyCode
-from pynput.mouse import Button
-from pynput.mouse import Controller as MouseController
+
+IS_LINUX = sys.platform.startswith("linux")
+if IS_LINUX:
+    import host_linux
+    from host_linux import Button, KeyController, MouseController
+else:
+    from pynput.keyboard import Controller as KeyController
+    from pynput.keyboard import Key, KeyCode
+    from pynput.mouse import Button
+    from pynput.mouse import Controller as MouseController
 
 PORT = int(os.environ.get("RD_PORT", "8765"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -86,6 +92,8 @@ def fetch_tailscale_cert():
             msg = (r.stderr or r.stdout).strip().splitlines()
             print(" https の証明書を取得できませんでした:", msg[-1] if msg else r.returncode)
             print("   （Tailscale の管理画面で MagicDNS と HTTPS Certificates をオンにしてください）")
+            if IS_LINUX:
+                print("   （権限のエラーなら、一度だけ sudo tailscale set --operator=$USER を実行してください）")
         return name
     except Exception as e:
         print(" https の証明書の確認中にエラー:", e)
@@ -111,6 +119,14 @@ async def cert_renewer(ctx):
             ctx.load_cert_chain(CERT_FILE, KEY_FILE)
         except Exception as e:
             print("証明書の読み込み直しに失敗しました:", e)
+
+
+def open_private(path):
+    """自分だけが読めるファイルとして書き込み用に開く（Linux で、ほかのユーザーに読まれないように）。"""
+    f = open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+    if IS_LINUX:
+        os.chmod(path, 0o600)
+    return f
 
 
 # ---------------- PIN（開いたときに聞く 4 桁の数字） ----------------
@@ -147,7 +163,7 @@ def set_pin_interactive():
             continue
         break
     salt = secrets.token_bytes(16)
-    with open(PIN_FILE, "w", encoding="utf-8") as f:
+    with open_private(PIN_FILE) as f:
         f.write(salt.hex() + ":" + _pin_hash(a, salt).hex() + "\n")
     print("PIN を保存しました。サーバーを起動し直すと有効になります。")
 
@@ -219,7 +235,7 @@ def load_token():
     except FileNotFoundError:
         pass
     tok = secrets.token_urlsafe(18)
-    with open(path, "w", encoding="utf-8") as f:
+    with open_private(path) as f:
         f.write(tok + "\n")
     return tok
 
@@ -242,43 +258,45 @@ kb = KeyController()
 
 BUTTONS = {0: Button.left, 1: Button.middle, 2: Button.right}
 
-SPECIAL = {
-    "Enter": "enter", "Backspace": "backspace", "Tab": "tab", "Escape": "esc",
-    "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left", "ArrowRight": "right",
-    "Delete": "delete", "Home": "home", "End": "end", "PageUp": "page_up",
-    "PageDown": "page_down", "Insert": "insert", "CapsLock": "caps_lock",
-    "Shift": "shift", "Control": "ctrl", "Alt": "alt", "Meta": "cmd", " ": "space",
-    "PrintScreen": "print_screen",
-}
-SPECIAL.update({f"F{i}": f"f{i}" for i in range(1, 13)})
-SPECIAL = {k: getattr(Key, v) for k, v in SPECIAL.items() if hasattr(Key, v)}
-# 日本語入力の切り替え（VK_KANJI）
-IME_KEY = KeyCode.from_vk(0x19)
-for name in ("IME", "Zenkaku", "Hankaku", "HankakuZenkaku", "KanjiMode"):
-    SPECIAL[name] = IME_KEY
+if IS_LINUX:
+    to_key = host_linux.to_key
+else:
+    SPECIAL = {
+        "Enter": "enter", "Backspace": "backspace", "Tab": "tab", "Escape": "esc",
+        "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left", "ArrowRight": "right",
+        "Delete": "delete", "Home": "home", "End": "end", "PageUp": "page_up",
+        "PageDown": "page_down", "Insert": "insert", "CapsLock": "caps_lock",
+        "Shift": "shift", "Control": "ctrl", "Alt": "alt", "Meta": "cmd", " ": "space",
+        "PrintScreen": "print_screen",
+    }
+    SPECIAL.update({f"F{i}": f"f{i}" for i in range(1, 13)})
+    SPECIAL = {k: getattr(Key, v) for k, v in SPECIAL.items() if hasattr(Key, v)}
+    # 日本語入力の切り替え（VK_KANJI）
+    IME_KEY = KeyCode.from_vk(0x19)
+    for name in ("IME", "Zenkaku", "Hankaku", "HankakuZenkaku", "KanjiMode"):
+        SPECIAL[name] = IME_KEY
 
+    def to_key(name, code=None):
+        """ブラウザのキー名を pynput のキーに変える。
 
-def to_key(name, code=None):
-    """ブラウザのキー名を pynput のキーに変える。
-
-    アルファベットと数字は「文字」ではなく「キーボードのそのキー」として送る。
-    文字として送ると、Shift を押しながらのときに大文字の文字が直接入力されてしまい、
-    Win+Shift+S や Ctrl+Shift+T のようなショートカットとして認識されないため。
-    """
-    if not isinstance(name, str):
+        アルファベットと数字は「文字」ではなく「キーボードのそのキー」として送る。
+        文字として送ると、Shift を押しながらのときに大文字の文字が直接入力されてしまい、
+        Win+Shift+S や Ctrl+Shift+T のようなショートカットとして認識されないため。
+        """
+        if not isinstance(name, str):
+            return None
+        if name in SPECIAL:
+            return SPECIAL[name]
+        if isinstance(code, str):
+            if len(code) == 4 and code.startswith("Key") and "A" <= code[3] <= "Z":
+                return KeyCode.from_vk(ord(code[3]))
+            if len(code) == 6 and code.startswith("Digit") and code[5].isdigit():
+                return KeyCode.from_vk(ord(code[5]))
+        if len(name) == 1:
+            if name.isascii() and name.isalnum():
+                return KeyCode.from_vk(ord(name.upper()))  # A〜Z / 0〜9 の仮想キーコード
+            return KeyCode.from_char(name)
         return None
-    if name in SPECIAL:
-        return SPECIAL[name]
-    if isinstance(code, str):
-        if len(code) == 4 and code.startswith("Key") and "A" <= code[3] <= "Z":
-            return KeyCode.from_vk(ord(code[3]))
-        if len(code) == 6 and code.startswith("Digit") and code[5].isdigit():
-            return KeyCode.from_vk(ord(code[5]))
-    if len(name) == 1:
-        if name.isascii() and name.isalnum():
-            return KeyCode.from_vk(ord(name.upper()))  # A〜Z / 0〜9 の仮想キーコード
-        return KeyCode.from_char(name)
-    return None
 
 
 # ---------------- 画面キャプチャ ----------------
@@ -585,7 +603,8 @@ try:
 except Exception:
     av = None
 
-H264_ORDER = ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"]
+H264_ORDER = ["h264_nvenc", "libx264"] if IS_LINUX else [
+    "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"]
 # RD_H264=libx264 のように指定すると、その方式だけを使う（うまく再生できないときの切り分け用）
 if os.environ.get("RD_H264"):
     H264_ORDER = [x.strip() for x in os.environ["RD_H264"].split(",") if x.strip()]
@@ -753,6 +772,7 @@ def info_message():
         "t": "info",
         "default": min(MONITOR_INDEX, len(MONITORS) - 1),
         "h264": av is not None,
+        "os": "linux" if IS_LINUX else "windows",
         "monitors": [{"w": m["width"], "h": m["height"], "l": m["left"], "t": m["top"]}
                      for m in MONITORS],
     })
@@ -911,6 +931,8 @@ class AudioHub:
         self.fmt = None
         self.error = None
         self.loop = None
+        self.proc = None  # Linux で録音に使っている parec
+        self.closing = False
 
     def subscribe(self, q, loop):
         self.loop = loop
@@ -926,8 +948,39 @@ class AudioHub:
         with self.lock:
             self.subs.discard(q)
 
+    def _send(self, a):
+        """録った音（16 ビット）を圧縮して、聞いている端末に配る。"""
+        with self.lock:
+            subs = list(self.subs)
+        if not subs:
+            return
+        # 先頭 2 バイト = 音声（2 バイト目の 1 は μ-law で圧縮済みの印）
+        pkt = b"\x02\x01" + mulaw_encode(a).tobytes()
+        for q in subs:
+            self.loop.call_soon_threadsafe(_offer, q, pkt)
+
+    def _run_linux(self):
+        """PulseAudio / PipeWire の「モニター」（出力している音そのもの）を録る。"""
+        rate, ch = host_linux.AUDIO_RATE, host_linux.AUDIO_CH
+        size = rate * 60 // 1000 * ch * 2  # 60ms 分
+        self.proc = host_linux.open_audio()
+        self.fmt = {"rate": rate, "ch": ch, "codec": "mulaw"}
+        time.sleep(0.3)  # 音声サーバーにつながらないときは、すぐに終わる
+        if self.proc.poll() is None:
+            print(f"音声: 既定の出力を {rate}Hz {ch}ch で送信")
+            self.ready.set()
+        while True:
+            data = self.proc.stdout.read(size)
+            if len(data) < size:
+                break
+            self._send(np.frombuffer(data, dtype=np.int16).reshape(-1, ch))
+        msg = self.proc.stderr.read().decode("utf-8", "replace").strip()
+        raise RuntimeError("音声の録音が止まりました: " + (msg or "parec が終了しました"))
+
     def run(self):
         try:
+            if IS_LINUX:
+                self._run_linux()
             if pyaudio is None:
                 raise RuntimeError("pyaudiowpatch / numpy がインストールされていません")
             p = pyaudio.PyAudio()
@@ -952,21 +1005,15 @@ class AudioHub:
             self.ready.set()
             while True:
                 data = stream.read(chunk, exception_on_overflow=False)
-                with self.lock:
-                    subs = list(self.subs)
-                if not subs:
-                    continue
                 a = np.frombuffer(data, dtype=np.int16).reshape(-1, nch)[:, :ch]
                 if dec == 2:
                     n = len(a) // 2 * 2
                     a = ((a[0:n:2].astype(np.int32) + a[1:n:2]) // 2).astype(np.int16)
-                # 先頭 2 バイト = 音声（2 バイト目の 1 は μ-law で圧縮済みの印）
-                pkt = b"\x02\x01" + mulaw_encode(a).tobytes()
-                for q in subs:
-                    self.loop.call_soon_threadsafe(_offer, q, pkt)
+                self._send(a)
         except Exception as e:
             self.error = str(e)
-            print("音声エラー:", e)
+            if not self.closing:
+                print("音声エラー:", e)
             self.ready.set()
 
 
@@ -1114,6 +1161,10 @@ if sys.platform == "win32":
 
     def left_button_down():
         return bool(_u32.GetAsyncKeyState(0x01) & 0x8000)  # 0x01 = VK_LBUTTON
+elif IS_LINUX:
+    _cursor = host_linux.CursorReader()
+    cursor_info, cursor_image = _cursor.info, _cursor.image
+    left_button_down = mouse.left_button_down
 else:
     def cursor_info():
         return "default", None
@@ -1146,7 +1197,7 @@ def get_cursor_image(hcur):
 
 
 async def stats_sender(ws, state):
-    """統計表示がオンのとき、1 秒ごとに Windows 側の数字を送る。"""
+    """統計表示がオンのとき、1 秒ごとに PC 側の数字を送る。"""
     last_pub, last_t = None, time.monotonic()
     try:
         while not ws.closed:
@@ -1293,6 +1344,9 @@ def handle(m, state, pressed):
     elif t == "kd":
         k = to_key(m.get("key"), m.get("code"))
         if k is not None:
+            old = pressed.get(str(m.get("code")))
+            if old is not None and old != k:
+                kb.release(old)  # 押している途中で Shift の状態が変わり、別の文字になった
             pressed[str(m.get("code"))] = k
             kb.press(k)
     elif t == "ku":
@@ -1316,6 +1370,8 @@ def handle(m, state, pressed):
         s = m.get("s")
         if isinstance(s, str) and s:
             kb.type(s[:2000])
+    elif t == "taskmgr":
+        host_linux.open_task_manager()  # Windows では Ctrl+Shift+Esc を送るので、ここには来ない
     elif t == "release":
         release_all(pressed)
     elif t == "stats":
@@ -1334,6 +1390,24 @@ def handle(m, state, pressed):
         if m.get("codec") in ("h264", "jpeg"):
             state["codec"] = m["codec"]
         state["force"] = True
+
+
+def cleanup():
+    """Linux：録音のプロセスを止め、文字入力のために借りたキーの割り当てを元に戻す。"""
+    if not IS_LINUX:
+        return
+    try:
+        AUDIO.closing = True
+        if AUDIO.proc is not None:
+            AUDIO.proc.terminate()
+        kb.close()
+    except Exception as e:
+        print("終了処理のエラー:", e)
+
+
+def exit_server(code):
+    cleanup()
+    os._exit(code)
 
 
 # ---------------- HTTP / WebSocket ----------------
@@ -1375,16 +1449,19 @@ async def ws_handler(request):
                     async with state["lock"]:
                         await ws.send_str(json.dumps({"t": "pong", "ts": m.get("ts")}))
                 elif m.get("t") == "restart_server":
-                    # 終了コード 3 で終わると、start.bat がもう一度起動する
+                    # 終了コード 3 で終わると、start.bat / start.sh がもう一度起動する
                     print(f"{peer} からの操作でサーバーを再起動します")
                     async with state["lock"]:
                         await ws.send_str(json.dumps({"t": "restarting"}))
-                    asyncio.get_running_loop().call_later(0.5, os._exit, 3)
+                    asyncio.get_running_loop().call_later(0.5, exit_server, 3)
                 elif m.get("t") == "quit_server":
                     print(f"{peer} からの操作でサーバーを終了します")
                     async with state["lock"]:
                         await ws.send_str(json.dumps({"t": "bye"}))
-                    asyncio.get_running_loop().call_later(0.5, os._exit, 0)
+                    asyncio.get_running_loop().call_later(0.5, exit_server, 0)
+                elif IS_LINUX and m.get("t") == "text":
+                    # 漢字などの入力には少し時間がかかるので、その間も映像を止めないようにする
+                    await asyncio.to_thread(handle, m, state, pressed)
                 else:
                     handle(m, state, pressed)
             except Exception as e:
@@ -1521,18 +1598,18 @@ body.sub #c{cursor:none}
 </div>
 <div id="stats"></div>
 <div id="menu">
-  <button data-keys="Meta,Shift,s">スクリーンショット（範囲を選ぶ）</button>
-  <button data-keys="Meta,PrintScreen">スクリーンショット（全体を PC に保存）</button>
+  <button data-keys="Meta,Shift,s" data-linux="Shift,PrintScreen">スクリーンショット（範囲を選ぶ）</button>
+  <button data-keys="Meta,PrintScreen" data-linux="PrintScreen">スクリーンショット（全体を PC に保存）</button>
   <button id="codecbtn">映像の方式：自動（H.264）</button>
   <button id="statsbtn">統計を表示</button>
   <button id="submode">サブディスプレイモード</button>
   <button id="saveimg">この画面をこの端末に画像で保存</button>
   <button data-keys="Escape">Esc キー</button>
   <button data-keys="Alt,F4">選択中のウィンドウを閉じる</button>
-  <button data-keys="Meta,Tab">ウィンドウ切り替え</button>
+  <button data-keys="Meta,Tab" data-linux="Control,Alt,ArrowDown">ウィンドウ切り替え</button>
   <button data-keys="Meta">スタートメニュー</button>
   <button data-keys="Meta,d">デスクトップを表示</button>
-  <button data-keys="Control,Shift,Escape">タスクマネージャー</button>
+  <button id="taskmgr" data-keys="Control,Shift,Escape">タスクマネージャー</button>
   <button id="reload">ページを再読み込み</button>
   <button id="disc">接続を切る（このページ）</button>
   <button id="restart">リモートデスクトップを再起動</button>
@@ -1924,6 +2001,7 @@ resize();
 const monSel = document.getElementById("mon");
 const isTouch = navigator.maxTouchPoints > 0 || matchMedia("(pointer: coarse)").matches;
 let monitors = [], relMode = false;
+let hostOS = "windows";  // 操作される PC の種類（つながったときに PC から届く）
 function sendCfg(){
   if (typeof refreshPickers === "function") refreshPickers();
   const [scale, quality] = document.getElementById("q").value.split(",").map(Number);
@@ -1938,6 +2016,8 @@ function setupMonitors(info){
   const list = info.monitors || [];
   monitors = list;
   serverH264 = !!info.h264;
+  hostOS = info.os || "windows";
+  document.getElementById("taskmgr").textContent = hostOS === "linux" ? "システムモニター" : "タスクマネージャー";
   monSel.innerHTML = "";
   list.forEach((m, i) => {
     if (i === 0 && list.length <= 2) return;  // モニター 1 枚なら「すべて」は不要
@@ -1957,6 +2037,7 @@ monSel.addEventListener("change", e => {
   try { localStorage.setItem("rd_mon", monSel.value); } catch(_) {}
   sendCfg(); e.target.blur();
 });
+const starter = () => hostOS === "linux" ? "start.sh" : "start.bat";
 function connect(){
   opened = false;
   ws = new WebSocket((location.protocol === "https:" ? "wss" : "ws") + "://" + location.host +
@@ -2015,7 +2096,7 @@ function connect(){
   ws.onclose = () => {
     authed = false;
     if (manualClose) return;
-    if (quitting) { showStatus("サーバーを終了しました。PC で start.bat を起動すると再開できます"); return; }
+    if (quitting) { showStatus("サーバーを終了しました。PC で " + starter() + " を起動すると再開できます"); return; }
     showStatus(opened ? "切断されました。再接続中…" : "接続できません（URL のトークンを確認してください）。再試行中…");
     setTimeout(connect, 2000);
   };
@@ -2116,7 +2197,7 @@ async function startRelLock(){
   if (!canKeyLock) {
     showStatus(window.isSecureContext
       ? "このブラウザはキーボード固定に対応していないため、Esc で解除されます"
-      : "Esc を Windows に送るには https:// の URL で開いてください（今は Esc で解除されます）", 4000);
+      : "Esc を PC に送るには https:// の URL で開いてください（今は Esc で解除されます）", 4000);
   } else if (!document.fullscreenElement) {
     try {
       fsByRel = true;
@@ -2338,7 +2419,8 @@ document.getElementById("more").addEventListener("click", e => {
 cv.addEventListener("touchstart", () => { menu.classList.remove("show"); picker.classList.remove("show"); }, {passive:true});
 cv.addEventListener("mousedown", () => { menu.classList.remove("show"); picker.classList.remove("show"); });
 menu.querySelectorAll("button[data-keys]").forEach(b => b.addEventListener("click", () => {
-  send({t:"combo", keys: b.dataset.keys.split(",")});
+  if (hostOS === "linux" && b.id === "taskmgr") send({t:"taskmgr"});
+  else send({t:"combo", keys: (hostOS === "linux" && b.dataset.linux || b.dataset.keys).split(",")});
   menu.classList.remove("show");
 }));
 // 今表示している画面（受け取った映像）を PNG にしてダウンロードする
@@ -2444,7 +2526,7 @@ function setStats(on){
       `  受信 ${Math.round(stat.bytes * 8 / 1000)} kbps\n` +
       "通信\n" +
       `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
-      "Windows\n" +
+      (hostOS === "linux" ? "Linux Mint" : "Windows") + "\n" +
       `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
       `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
       `  圧縮 ${sv.enc_ms ?? "-"} ms   送信量 ${sv.kbps ?? "-"} kbps`;
@@ -2495,7 +2577,7 @@ document.getElementById("restart").addEventListener("click", () => {
 });
 document.getElementById("quit").addEventListener("click", () => {
   menu.classList.remove("show");
-  if (!confirm("PC 側のリモートデスクトップのサーバーを終了します。\nもう一度使うには、PC で start.bat を起動し直す必要があります。終了しますか？")) return;
+  if (!confirm("PC 側のリモートデスクトップのサーバーを終了します。\nもう一度使うには、PC で " + starter() + " を起動し直す必要があります。終了しますか？")) return;
   quitting = true;
   send({t:"quit_server"});
 });
@@ -2635,12 +2717,16 @@ def main():
     print(" Chrome / iPad で次の URL を開いてください:")
     print(f"   http://{ip}:{PORT}/?token={TOKEN}")
     if ssl_ctx and ts_name:
-        print(" https（Esc などを Windows に送れる。Tailscale をオンにして開く）:")
+        print(" https（Esc などを PC に送れる。Tailscale をオンにして開く）:")
         print(f"   https://{ts_name}:{HTTPS_PORT}/?token={TOKEN}")
     print(" 終了するには Ctrl+C")
     print("=" * 60)
 
     async def serve():
+        if IS_LINUX:
+            import signal
+            for sig in (signal.SIGTERM, signal.SIGHUP):  # ログアウトや端末を閉じたとき
+                asyncio.get_running_loop().add_signal_handler(sig, exit_server, 0)
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", PORT).start()
@@ -2653,6 +2739,8 @@ def main():
         asyncio.run(serve())
     except KeyboardInterrupt:
         pass
+    finally:
+        cleanup()
 
 
 if __name__ == "__main__":

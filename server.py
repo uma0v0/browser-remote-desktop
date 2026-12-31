@@ -614,6 +614,109 @@ def _nal_units(data):
     return out
 
 
+class _Bits:
+    """SPS を 1 ビットずつ読む。"""
+
+    def __init__(self, data):
+        self.s = "".join(f"{b:08b}" for b in data)
+        self.p = 0
+
+    def u(self, n):
+        v = self.s[self.p:self.p + n]
+        if len(v) < n:
+            raise ValueError("SPS が途中で終わっています")
+        self.p += n
+        return int(v, 2) if n else 0
+
+    def ue(self):
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+            if z > 32:
+                raise ValueError("SPS の値が正しくありません")
+        return (1 << z) - 1 + self.u(z)
+
+
+def _ue(v):
+    b = f"{v + 1:b}"
+    return "0" * (len(b) - 1) + b
+
+
+def sps_no_reorder(nal, reorder=0):
+    """SPS（区切り込み）に「画面の順番の入れ替えはない」と書き込んで返す。
+
+    GPU の圧縮機能によってはこれが書かれず、再生側が入れ替えに備えて 1〜2 枚待つので、その分遅れる。
+    B フレームは使わない（max_b_frames=0）ので、入れ替えは起きない。読めない形なら ValueError。
+    """
+    n = 4 if nal[2] == 0 else 3
+    b = _Bits(nal[n:n + 1] + nal[n + 1:].replace(b"\0\0\3", b"\0\0"))
+    b.u(8)
+    profile = b.u(8)
+    b.u(16)
+    b.ue()
+    if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        if b.ue() == 3:
+            b.u(1)
+        b.ue(), b.ue(), b.u(1)
+        if b.u(1):
+            raise ValueError("量子化行列つきの SPS には対応していません")
+    b.ue()
+    poc = b.ue()
+    if poc == 0:
+        b.ue()
+    elif poc == 1:
+        b.u(1), b.ue(), b.ue()
+        for _ in range(b.ue()):
+            b.ue()
+    refs = b.ue()
+    b.u(1), b.ue(), b.ue()
+    if not b.u(1):
+        b.u(1)
+    b.u(1)
+    if b.u(1):
+        b.ue(), b.ue(), b.ue(), b.ue()
+    if b.u(1):  # VUI がある。bitstream_restriction の手前まで読み進める
+        if b.u(1) and b.u(8) == 255:
+            b.u(32)
+        if b.u(1):
+            b.u(1)
+        if b.u(1):
+            b.u(4)
+            if b.u(1):
+                b.u(24)
+        if b.u(1):
+            b.ue(), b.ue()
+        if b.u(1):
+            b.u(65)
+        hrd = 0
+        for _ in range(2):
+            if b.u(1):
+                hrd = 1
+                cnt = b.ue() + 1
+                b.u(8)
+                for _ in range(cnt):
+                    b.ue(), b.ue(), b.u(1)
+                b.u(20)
+        if hrd:
+            b.u(1)
+        b.u(1)
+        head = b.s[:b.p]
+    else:
+        head = b.s[:b.p - 1] + "1" + "0" * 8  # VUI あり、中身の各項目はなし
+    # restriction あり、mv はみ出し可、サイズ制限は標準値、入れ替え枚数、ためる枚数
+    bits = head + "11" + _ue(2) + _ue(1) + _ue(15) + _ue(15) + _ue(reorder) + _ue(max(refs, reorder, 1)) + "1"
+    bits += "0" * (-len(bits) % 8)
+    raw = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    out, zeros = bytearray(nal[:n]), 0
+    for c in raw:  # 00 00 0x が区切りと間違われないように 03 をはさむ
+        if zeros >= 2 and c <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(c)
+        zeros = zeros + 1 if c == 0 else 0
+    return bytes(out)
+
+
 class H264Encoder:
     def __init__(self):
         self.ctx = None
@@ -717,6 +820,12 @@ class H264Encoder:
         if not data:
             return None
         nals = _nal_units(data)
+        if self.name != "libx264" and any(t == 7 for t, _ in nals):  # libx264 は初めから書いてくれる
+            try:
+                nals = [(t, sps_no_reorder(b) if t == 7 else b) for t, b in nals]
+                data = b"".join(b for _, b in nals)
+            except (ValueError, IndexError) as e:
+                print("  SPS を書き換えられないので、そのまま送ります:", e)
         # キーフレームかどうかは、中身に IDR（NAL の種類 5）があるかで決める。
         # 圧縮の部品によっては、IDR ではない I フレームもキーフレームと申告するため
         key = any(t == 5 for t, _ in nals)

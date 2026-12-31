@@ -376,6 +376,7 @@ class Grabber:
         self.mon = dict(mon)
         self.key = mon_key(mon)
         self.subs = {}          # 端末 -> 欲しいフレームレート
+        self.wakes = {}         # 端末 -> (イベントループ, 新しい画面を知らせる Event)
         self.lock = threading.Lock()
         self.latest = None      # 最新の画面（高さ×幅×4 の BGRA）
         self.version = 0        # 画面が変わるたびに増える
@@ -388,13 +389,15 @@ class Grabber:
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
-    def subscribe(self, sid, fps):
+    def subscribe(self, sid, fps, loop, wake):
         with self.lock:
             self.subs[sid] = fps
+            self.wakes[sid] = (loop, wake)
 
     def unsubscribe(self, sid):
         with self.lock:
             self.subs.pop(sid, None)
+            self.wakes.pop(sid, None)
 
     def _mss_frame(self):
         shot = get_sct().grab(self.mon)
@@ -404,6 +407,13 @@ class Grabber:
         self.latest = frame
         self.version += 1
         self.published += 1  # 統計用（撮影できた枚数）
+        with self.lock:
+            wakes = list(self.wakes.values())
+        for loop, wake in wakes:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass  # サーバーの終了中
 
     def run(self):
         cam, dx_fail, idle_since, dx_next = None, 0, None, 0.0
@@ -839,6 +849,10 @@ class H264Encoder:
 
 
 
+# このファイルの中身から作る版の番号。統計に出して、新しい版で動いているかを確かめられるようにする
+with open(os.path.abspath(__file__), "rb") as _f:
+    APP_VER = hashlib.sha256(_f.read().replace(b"\r\n", b"\n")).hexdigest()[:6]
+
 MON_VER = 0  # モニター構成が変わるたびに増える
 
 
@@ -863,6 +877,7 @@ def info_message():
         "default": min(MONITOR_INDEX, len(MONITORS) - 1),
         "h264": av is not None,
         "clip": CLIP_OK,
+        "ver": APP_VER,
         "monitors": [{"w": m["width"], "h": m["height"], "l": m["left"], "t": m["top"]}
                      for m in MONITORS],
     })
@@ -896,9 +911,10 @@ async def sender(ws, state):
     sid = id(state)
     grabber, seen, failing = None, -1, False
     h264, h264_dead, was_h264, last_change = None, False, False, 0.0
+    wake, due = asyncio.Event(), loop.time()
     try:
         while not ws.closed:
-            t0 = loop.time()
+            wake.clear()
             if ver != MON_VER:
                 ver = MON_VER
                 state["mon"] = min(state["mon"], len(MONITORS) - 1)
@@ -912,7 +928,7 @@ async def sender(ws, state):
                 grabber = get_grabber(mon)
                 seen = -1
                 state["force"] = True
-            grabber.subscribe(sid, state["fps"])
+            grabber.subscribe(sid, state["fps"], loop, wake)
             state["grabber"] = grabber
 
             if grabber.error and not failing:
@@ -973,7 +989,19 @@ async def sender(ws, state):
                         head = b"\x01" if i + FRAME_CHUNK >= len(data) else b"\x03"
                         async with state["lock"]:
                             await ws.send_bytes(head + part)
-            await asyncio.sleep(max(0.0, 1 / state["fps"] - (loop.time() - t0)))
+            # 次の画面が撮れたら、すぐに起きて送る。時間を決めて待つと、Windows では約 16ms 刻みでしか
+            # 待てないため、毎回寝過ごして 30fps のはずが 22fps ほどに落ちる。
+            # 変化がないときは少し長めの間隔で回る（仕上げの同じ画面が、次の新しい画面を待たせないように）
+            period = 1 / state["fps"]
+            due = max(due + period, loop.time() - period)
+            try:
+                await asyncio.wait_for(wake.wait(), max(period * 1.5, 0.06))
+            except asyncio.TimeoutError:
+                continue
+            # ほかの端末がもっと高い fps で見ているときは、この端末の fps まで間引く
+            ahead = due - loop.time()
+            if ahead > period / 2:
+                await asyncio.sleep(ahead)
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     except Exception as e:
@@ -2090,7 +2118,7 @@ function msePush(data, key){
   if (key) m.keys.push(m.pts / MSE_SCALE);
   decStart.push({pts: m.pts / MSE_SCALE, t: performance.now()});
   m.queue.push(mp4Frame(++m.seq, m.pts, dur, key, data));
-  m.pts += dur;
+  m.pts += dur; m.dur = dur;
   mseFlush(m);
   // 再生が遅れてきたら、速く再生して追いつく。大きく遅れたら（タブを隠していたときなど）、
   // キーフレームをもらってそこまで飛ばす
@@ -2114,6 +2142,7 @@ function mseShown(now, meta){
     let t0;
     while (decStart.length && decStart[0].pts <= meta.mediaTime + 0.001) t0 = decStart.shift().t;
     stat.frames++; if (t0 !== undefined) stat.decMs += performance.now() - t0;
+    stat.lagMs += Math.max(0, mse.pts - mse.dur - meta.mediaTime * MSE_SCALE) / MSE_SCALE * 1000;
   }
   mseVideo.requestVideoFrameCallback(mseShown);
 }
@@ -2395,6 +2424,7 @@ function connect(){
       }
       else if (m.t === "info") {
         authed = true; setupMonitors(m);
+        serverVer = m.ver || "-";
         serverClip = !!m.clip; sendClipCfg();
         if (statsOn) send({t:"stats", on:true});
         if (audioOn) send({t:"audio", on:true});
@@ -2653,7 +2683,7 @@ cv.addEventListener("touchcancel", e => touchEnd(e, true), {passive:false});
 // ---------- コピー＆ペーストの共有（文字だけ） ----------
 // http のページでは navigator.clipboard が使えないので、ブラウザの「貼り付け」イベントと
 // execCommand("copy") を使う（どちらも http でも動く）。
-let serverClip = false, clipOn = true;
+let serverVer = "-", serverClip = false, clipOn = true;
 let hostClip = null;       // PC でコピーされたが、まだこの端末のクリップボードに入れられていない文字
 let lastLocal = null;      // この端末のクリップボードの、最後に確認した中身
 let localMaybeNew = true;  // この端末で新しくコピーされた可能性があるか（ほかのウィンドウに移ったら true）
@@ -2926,7 +2956,7 @@ document.getElementById("submode").addEventListener("click", () => {
   setSubMode(!subMode, true);
 });
 // ---------- 統計表示（どこで時間がかかっているかを見る） ----------
-const stat = {frames: 0, decMs: 0, bytes: 0, rtt: null, server: null};
+const stat = {frames: 0, decMs: 0, lagMs: 0, bytes: 0, rtt: null, server: null};
 let statsOn = false, statsTimer = null;
 const statsEl = document.getElementById("stats"), statsBtn = document.getElementById("statsbtn");
 function setStats(on){
@@ -2937,7 +2967,7 @@ function setStats(on){
   send({t:"stats", on});
   clearInterval(statsTimer);
   if (!on) return;
-  stat.frames = stat.decMs = stat.bytes = 0;
+  stat.frames = stat.decMs = stat.bytes = stat.lagMs = 0;
   statsTimer = setInterval(() => {
     send({t:"ping", ts: performance.now()});
     const sv = stat.server || {};
@@ -2948,11 +2978,12 @@ function setStats(on){
       `  受信 ${Math.round(stat.bytes * 8 / 1000)} kbps\n` +
       "通信\n" +
       `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
-      "Windows\n" +
+      (useMse && mse ? `  未再生 ${stat.frames ? (stat.lagMs / stat.frames).toFixed(0) : "-"} ms   映像 ${fb.width}×${fb.height}\n` : "") +
+      `Windows（版 ${serverVer}）\n` +
       `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
       `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (useMse ? "（動画プレーヤーで再生）" : hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
       `  圧縮 ${sv.enc_ms ?? "-"} ms   送信量 ${sv.kbps ?? "-"} kbps`;
-    stat.frames = stat.decMs = stat.bytes = 0;
+    stat.frames = stat.decMs = stat.bytes = stat.lagMs = 0;
   }, 1000);
 }
 statsBtn.addEventListener("click", () => { menu.classList.remove("show"); setStats(!statsOn); });

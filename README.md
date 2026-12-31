@@ -1,6 +1,6 @@
 # ブラウザ用リモートデスクトップ
 
-Windows 11 / 10 と Linux Mint の PC の画面を、Chrome や iPad / iPhone の Safari から見て操作できるリモートデスクトップです。
+Windows PC の画面を、Chrome や iPad / iPhone の Safari から見て操作できるリモートデスクトップです。
 PC 側で Python のサーバーを動かし、ほかの端末ではブラウザで URL を開くだけで使えます。アプリのインストールは要りません。
 
 ## できること
@@ -11,7 +11,7 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 - PC の音声をブラウザで再生
 - 画質（低〜最高）とフレームレート（15 / 30 / 60fps）の切り替え
 - 映像は H.264 で送るので、動画やスクロールでも通信量が少ない（GPU の圧縮機能があれば GPU、なければ CPU。H.264 を再生できないブラウザには、変わった部分だけを JPEG で送る）
-- Windows では、画面を GPU（Desktop Duplication）で撮影し、使えないときは自動で CPU に切り替わる
+- 画面は GPU（Desktop Duplication）で撮影し、使えないときは自動で CPU に切り替わる
 - 日本語入力（iPad / iPhone のキーボードで変換した文字をそのまま送れる）
 - iPad 向けの操作：ピンチで拡大、2 本指スクロール、長押しで右クリック、余白なしの「いっぱい」表示
 - よく使う操作のメニュー：Alt+F4、Win+Tab、スクリーンショット、タスクマネージャー、Esc など
@@ -21,8 +21,8 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 
 ## 必要なもの
 
-- 操作される側の PC：Windows 10 / 11、または Linux Mint（X11 のセッション）
-- Python 3.10 以上（Windows では Microsoft Store の「Python install manager」で入れるのが簡単です。Linux Mint には最初から入っています）
+- Windows 10 / 11 の PC（操作される側）
+- Python 3.10 以上（Microsoft Store の「Python install manager」で入れるのが簡単です）
 - 操作する側：Chrome、Edge、iPad / iPhone の Safari など
 - 外から使う場合：[Tailscale](https://tailscale.com/)（PC と操作する端末の両方に入れる）
 
@@ -30,14 +30,7 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 
 **操作される側（サーバー）**
 
-- Windows 10 / 11 と、Linux Mint（X11）に対応しています。Windows から Mint、Mint から Windows のどちらの向きでも操作できます。
-
-| 機能 | Windows 10 / 11 | Linux Mint |
-| --- | --- | --- |
-| 画面の撮影 | GPU（だめなら CPU） | CPU |
-| H.264 の圧縮 | GPU（NVIDIA / Intel / AMD）または CPU | NVIDIA の GPU または CPU |
-| PC の音声 | ○ | ○（PipeWire / PulseAudio） |
-| Wayland のセッション | － | ×（ログイン画面で、Wayland と書かれていないほうを選ぶ） |
+- Windows 10 / 11 のみです（画面の撮影やキー入力に Windows の機能を使っています）。
 
 **操作する側（ブラウザ）**
 
@@ -67,8 +60,6 @@ PC 側で Python のサーバーを動かし、ほかの端末ではブラウザ
 
 ## インストールと起動
 
-### Windows
-
 1. このリポジトリをダウンロードして、好きなフォルダに置きます。
 2. `start.bat` をダブルクリックします。必要なライブラリが自動で入り、サーバーが起動します。
 3. 黒い画面に表示された URL を、操作する端末のブラウザで開きます。
@@ -81,33 +72,11 @@ http://192.168.x.x:8765/?token=xxxxxxxx
 - 初回はファイアウォールの確認が出ます。「プライベート ネットワーク」だけを許可してください。
 - 管理者権限のアプリ（タスクマネージャーなど）も操作したい場合は、`start.bat` を右クリックして「管理者として実行」で起動します。
 
-### Linux Mint
-
-1. 必要な部品を入れます（最初の 1 回だけ。もう入っていれば何も起きません）。
-
-   ```bash
-   sudo apt install python3-venv pulseaudio-utils
-   ```
-
-2. このリポジトリのフォルダで端末を開き、起動します。ライブラリは、フォルダの中の `.venv` に自動で入ります。
-
-   ```bash
-   bash start.sh
-   ```
-
-3. 表示された URL を、操作する端末のブラウザで開きます。
-
-- ファイアウォール（ufw）をオンにしている場合は、使う範囲だけを許可してください（例：`sudo ufw allow from 192.168.0.0/16 to any port 8765 proto tcp`）。
-- ログイン時に自動で起動するには `bash start.sh --autostart-on`、やめるには `bash start.sh --autostart-off` を実行します。
-- https（Tailscale）を使う場合は、証明書を取得できるように、一度だけ `sudo tailscale set --operator=$USER` を実行します。
-- ⌨ からの文字入力は、PC 側の日本語入力をオフにした状態で使ってください（オンだと、英字が変換の対象になります）。
-- ログイン画面は、まだサーバーが動いていないため操作できません。
-
 ### PIN を設定する（任意）
 
-`set_pin.bat`（Linux Mint では `bash start.sh --set-pin`）を実行して数字 4 桁を入力し、サーバーを起動し直します。ページを開くたびに PIN を聞かれるようになります。5 回続けて間違えると、その端末からは 5 分間入力できなくなります。PIN をやめるときは `pin.txt` を消して起動し直します。
+`set_pin.bat` を実行して数字 4 桁を入力し、サーバーを起動し直します。ページを開くたびに PIN を聞かれるようになります。5 回続けて間違えると、その端末からは 5 分間入力できなくなります。PIN をやめるときは `pin.txt` を消して起動し直します。
 
-### ログイン時に自動で起動する（Windows、管理者として）
+### ログイン時に自動で起動する（管理者として）
 
 管理者のターミナル（PowerShell）で、`$dir` を `start.bat` のあるフォルダに書き換えてから実行します。
 
@@ -200,7 +169,7 @@ iPad / iPhone の操作：
 
 ## 設定（環境変数）
 
-Windows では `start.bat` の `python server.py` の行の前に `set 名前=値`、Linux Mint では `start.sh` の「設定」の欄に `export 名前=値` を書くと変えられます。
+`start.bat` の `python server.py` の行の前に `set 名前=値` を書くと変えられます。
 
 | 名前 | 既定 | 内容 |
 | --- | --- | --- |
@@ -212,7 +181,7 @@ Windows では `start.bat` の `python server.py` の行の前に `set 名前=�
 | `RD_CAPTURE` | （GPU） | `mss` にすると、いつも CPU で撮影する |
 | `RD_H264` | （自動） | H.264 の圧縮方式を指定する（例：`libx264`、`h264_qsv`）。カンマ区切りで順番も指定できる |
 
-映像の方式（H.264 / JPEG）は、「⋯」メニューの「映像の方式」で端末ごとに切り替えられます。H.264 には PyAV（`pip install av`）が必要で、`start.bat` / `start.sh` が自動で入れます。入れられなかったときは JPEG だけになります。
+映像の方式（H.264 / JPEG）は、「⋯」メニューの「映像の方式」で端末ごとに切り替えられます。H.264 には PyAV（`pip install av`）が必要で、`start.bat` が自動で入れます。入れられなかったときは JPEG だけになります。
 
 ## セキュリティについて
 
@@ -224,7 +193,7 @@ Windows では `start.bat` の `python server.py` の行の前に `set 名前=�
 - 管理者として起動すると、管理者権限のアプリも操作できるようになる。そのぶん、トークンが漏れたときの影響も大きくなる。
 - Tailscale のアカウントには二段階認証を設定する。
 
-Windows のロック画面と UAC の確認画面は、Windows の仕組み上、撮影も操作もできません。
+ロック画面と UAC の確認画面は、Windows の仕組み上、撮影も操作もできません。
 
 ## 困ったとき
 

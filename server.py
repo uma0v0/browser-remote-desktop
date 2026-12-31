@@ -1721,15 +1721,25 @@ let videoQueue = Promise.resolve();
 // ---------- H.264 の再生（ブラウザの WebCodecs を使う） ----------
 let h264Ok = false, serverH264 = false, codecPref = "auto";
 try { codecPref = localStorage.getItem("rd_codec") || "auto"; } catch(_) {}
+// WebCodecs は https などの安全なページでしか使えない。使えないときは、http でも使える
+// 動画プレーヤー（MSE）で再生する。Safari は遅延を確かめられていないので、対象にしない（JPEG のまま）
+let useMse = false;
+const isSafari = /^((?!chrome|chromium|android|crios|fxios).)*safari/i.test(navigator.userAgent) ||
+                 /iPad|iPhone|iPod/.test(navigator.userAgent);
+function tryMse(){
+  if (!isSafari && window.MediaSource && mseVideo.requestVideoFrameCallback && MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')) {
+    useMse = h264Ok = true;
+    sendCfg();
+  } else if (!window.isSecureContext) {
+    setTimeout(() => showStatus(
+      "http で開いているため H.264 が使えず、JPEG で表示しています。" +
+      "https の URL で開くか、ブラウザの設定でこのアドレスを安全扱いにすると軽くなります（README 参照）", 8000), 2500);
+  }
+}
 if (typeof VideoDecoder !== "undefined") {
   VideoDecoder.isConfigSupported({codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080})
-    .then(r => { h264Ok = !!r.supported; sendCfg(); }).catch(() => {});
-} else if (!window.isSecureContext) {
-  // H.264 の再生（WebCodecs）は、https の安全な接続のページでしか使えない
-  setTimeout(() => showStatus(
-    "http で開いているため H.264 が使えず、JPEG で表示しています。" +
-    "https の URL で開くか、ブラウザの設定でこのアドレスを安全扱いにすると軽くなります（README 参照）", 8000), 2500);
-}
+    .then(r => { if (r.supported) { h264Ok = true; sendCfg(); } else tryMse(); }).catch(tryMse);
+} else setTimeout(tryMse, 0);  // sendCfg などの準備ができてから
 // ブラウザが「対応している」と答えても、実際には再生できないことがある（Linux の Firefox など）。
 // H.264 で映像が一度も映らない・エラーが続くときは、このページを開いている間だけ JPEG に戻す。
 let h264Broken = false, h264Errors = 0, h264Watch = null, h264Shown = false;
@@ -1751,6 +1761,7 @@ function giveUpH264(why){
   console.warn("H.264 をやめて JPEG にします:", why);
   try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
   vdec = null;
+  mseClose();
   showStatus("このブラウザでは H.264 を再生できなかったため、JPEG に切り替えました（" + (why || "理由不明") + "）", 8000);
   sendCfg();
 }
@@ -1829,7 +1840,8 @@ function applyH264(buf){
     const codec = "avc1." + h(sps[1]) + h(sps[2]) + h(sps[3]);
     const desc = avcDescription(sps, pps);
     const descKey = Array.from(desc).join(",");
-    if (!vdec || vdec.state === "closed" || codec !== vdecCodec || W !== vdecW || H !== vdecH || descKey !== vdecDesc) {
+    if (useMse) { mseKey(codec, desc, descKey, W, H); needKey = false; }
+    else    if (!vdec || vdec.state === "closed" || codec !== vdecCodec || W !== vdecW || H !== vdecH || descKey !== vdecDesc) {
       try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
       vdec = new VideoDecoder({
         output: onVideoFrame,
@@ -1854,6 +1866,10 @@ function applyH264(buf){
     }
     needKey = false;
   }
+  if (useMse) {
+    if (needKey || !mse) requestKey(); else msePush(data, key);
+    return;
+  }
   if (needKey || !vdec || vdec.state !== "configured") { requestKey(); return; }
   // 再生が追いつかずにたまってきたら、次のキーフレームまで飛ばして遅れを取り戻す
   if (vdec.decodeQueueSize > 6 && !key) { needKey = true; requestKey(); return; }
@@ -1867,6 +1883,132 @@ function applyH264(buf){
     if (++h264Errors >= 3) giveUpH264(e && e.message); else requestKey();
   }
 }
+// ---------- H.264 の再生（動画プレーヤー＝MSE。http のページ用） ----------
+// 1 枚ずつ小さな動画ファイル（fMP4）の断片にして <video> に渡し、映った画面を fb に写す。
+// 時刻は「届いた順に一定間隔」で付ける。画面が止まっている間は再生も最後の 1 枚で止まって待つ。
+const MSE_SCALE = 10000;      // 1 秒 = 10000
+// 1 枚の長さを実際の間隔より少し短くして、再生がいつも最新の 1 枚に追いついているようにする。
+// 1.0 だと届き方のゆらぎの分だけ遅れがたまり、短すぎるとコマ落ちする（0.7 が測って一番よかった）
+const MSE_STEP = 0.7;
+let mse = null, mseErrors = 0;
+const mseVideo = document.createElement("video");
+mseVideo.muted = true; mseVideo.playsInline = true; mseVideo.disableRemotePlayback = true;
+// 画面の外や非表示だと再生が止められるので、表示用の canvas の裏に小さく置く
+mseVideo.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;z-index:-1;pointer-events:none";
+document.body.appendChild(mseVideo);
+
+function concatU8(list){
+  let n = 0; for (const a of list) n += a.length;
+  const out = new Uint8Array(n); let o = 0;
+  for (const a of list) { out.set(a, o); o += a.length; }
+  return out;
+}
+const u32 = (...v) => { const a = new Uint8Array(v.length * 4), d = new DataView(a.buffer); v.forEach((x, i) => d.setUint32(i * 4, x)); return a; };
+const u16 = (...v) => { const a = new Uint8Array(v.length * 2), d = new DataView(a.buffer); v.forEach((x, i) => d.setUint16(i * 2, x)); return a; };
+const chars = s => Uint8Array.from(s, c => c.charCodeAt(0));
+const box = (type, ...parts) => { const b = concatU8(parts); return concatU8([u32(b.length + 8), chars(type), b]); };
+const MATRIX = u32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
+function mp4Init(W, H, avcC){
+  const zero = n => new Uint8Array(n);
+  const avc1 = box("avc1", zero(6), u16(1), zero(16), u16(W, H), u32(0x480000, 0x480000, 0), u16(1),
+                   zero(32), u16(0x18, 0xFFFF), box("avcC", avcC));
+  const stbl = box("stbl", box("stsd", u32(0, 1), avc1), box("stts", u32(0, 0)), box("stsc", u32(0, 0)),
+                   box("stsz", u32(0, 0, 0)), box("stco", u32(0, 0)));
+  const minf = box("minf", box("vmhd", u32(1, 0, 0)), box("dinf", box("dref", u32(0, 1), box("url ", u32(1)))), stbl);
+  const mdia = box("mdia", box("mdhd", u32(0, 0, 0, MSE_SCALE, 0), u16(0x55C4, 0)),
+                   box("hdlr", u32(0, 0), chars("vide"), zero(12), chars("video\0")), minf);
+  const trak = box("trak", box("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0, 0, 0), MATRIX, u32(W << 16 >>> 0, H << 16 >>> 0)), mdia);
+  // 長さを 0（不明）にしておくと、ブラウザは生放送とみなして、ためこまずに再生する
+  return concatU8([
+    box("ftyp", chars("isom"), u32(0x200), chars("isomiso2avc1mp41")),
+    box("moov", box("mvhd", u32(0, 0, 0, MSE_SCALE, 0, 0x10000), u16(0x100, 0), u32(0, 0), MATRIX, zero(24), u32(2)),
+        trak, box("mvex", box("trex", u32(0, 1, 1, 0, 0, 0))))]);
+}
+function mp4Frame(seq, pts, dur, key, data){
+  const moof = off => box("moof", box("mfhd", u32(0, seq)),
+    box("traf", box("tfhd", u32(0x20000, 1)), box("tfdt", u32(0, pts)),
+        box("trun", u32(0x701, 1, off, dur, data.length, key ? 0x2000000 : 0x1010000))));
+  return concatU8([moof(moof(0).length + 8), u32(data.length + 8), chars("mdat"), data]);
+}
+function mseClose(){
+  if (!mse) return;
+  const m = mse; mse = null;
+  clearTimeout(m.watch);
+  mseVideo.removeAttribute("src"); mseVideo.load();
+  URL.revokeObjectURL(m.url);
+  decStart.length = 0;
+}
+function mseFail(m, why){
+  if (mse !== m) return;
+  console.warn("動画プレーヤーでの再生に失敗しました:", why);
+  mseClose(); needKey = true;
+  if (++mseErrors >= 3) giveUpH264(why); else requestKey();
+}
+function mseKey(codec, desc, descKey, W, H){
+  if (mse && mse.key === descKey + W + "x" + H) return;
+  mseClose();
+  const ms = new MediaSource();
+  const m = mse = {key: descKey + W + "x" + H, ms, sb: null, url: URL.createObjectURL(ms), seq: 0, pts: 0,
+                   queue: [mp4Init(W, H, desc)], keys: [], watch: 0, shown: false};
+  ms.addEventListener("sourceopen", () => {
+    if (mse !== m || m.sb) return;
+    try { m.sb = ms.addSourceBuffer(`video/mp4; codecs="${codec}"`); }
+    catch (e) { mseFail(m, e.message); return; }
+    m.sb.addEventListener("updateend", () => mseFlush(m));
+    mseFlush(m);
+  });
+  mseVideo.src = m.url;
+  mseVideo.play().catch(() => {});
+  m.watch = setTimeout(() => { if (!m.shown) mseFail(m, "4 秒たっても映らない"); }, 4000);
+}
+mseVideo.addEventListener("error", () => { if (mse) mseFail(mse, mseVideo.error && mseVideo.error.message); });
+function mseFlush(m){
+  if (mse !== m || !m.sb || m.sb.updating) return;
+  try {
+    if (m.queue.length) {
+      const q = m.queue; m.queue = [];
+      m.sb.appendBuffer(q.length === 1 ? q[0] : concatU8(q));
+    } else if (m.keys.length > 1 && mseVideo.currentTime > m.keys[1] + 0.5) {
+      // 見終わった分を捨てる。続きの再生に要るので、必ずキーフレームの手前までにする
+      m.keys.shift();
+      m.sb.remove(0, m.keys[0]);
+    }
+  } catch (e) { mseFail(m, e.message); }
+}
+function msePush(data, key){
+  const m = mse, fps = Number(document.getElementById("fps").value) || 30;
+  const dur = Math.round(MSE_SCALE / fps * MSE_STEP);
+  if (key) m.keys.push(m.pts / MSE_SCALE);
+  decStart.push({pts: m.pts / MSE_SCALE, t: performance.now()});
+  m.queue.push(mp4Frame(++m.seq, m.pts, dur, key, data));
+  m.pts += dur;
+  mseFlush(m);
+  // 再生が遅れてきたら、速く再生して追いつく。大きく遅れたら（タブを隠していたときなど）、
+  // キーフレームをもらってそこまで飛ばす
+  const lag = m.pts / MSE_SCALE - mseVideo.currentTime, f = lag * fps;
+  if (lag > 1) {
+    if (key) mseVideo.currentTime = (m.pts - dur) / MSE_SCALE;
+    else if (!document.hidden) requestKey();
+  }
+  const rate = f > 8 ? 4 : f > 3 ? 1.5 : 1;
+  if (mseVideo.playbackRate !== rate) mseVideo.playbackRate = rate;
+  if (mseVideo.paused && !document.hidden) mseVideo.play().catch(() => {});
+}
+function mseShown(now, meta){
+  if (mse) {
+    mse.shown = h264Shown = true; mseErrors = 0;
+    const W = mseVideo.videoWidth, H = mseVideo.videoHeight;
+    if (fb.width !== W || fb.height !== H) { fb.width = W; fb.height = H; }
+    fbx.drawImage(mseVideo, 0, 0);
+    frame = fb;
+    requestDraw();
+    let t0;
+    while (decStart.length && decStart[0].pts <= meta.mediaTime + 0.001) t0 = decStart.shift().t;
+    stat.frames++; if (t0 !== undefined) stat.decMs += performance.now() - t0;
+  }
+  mseVideo.requestVideoFrameCallback(mseShown);
+}
+if (mseVideo.requestVideoFrameCallback) mseVideo.requestVideoFrameCallback(mseShown);
 async function applyVideo(buf){
   const tDec = performance.now();
   const kind = buf[0];
@@ -2699,7 +2841,7 @@ function setStats(on){
       `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
       "Windows\n" +
       `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
-      `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
+      `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (useMse ? "（動画プレーヤーで再生）" : hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
       `  圧縮 ${sv.enc_ms ?? "-"} ms   送信量 ${sv.kbps ?? "-"} kbps`;
     stat.frames = stat.decMs = stat.bytes = 0;
   }, 1000);

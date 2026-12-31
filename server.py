@@ -376,6 +376,7 @@ class Grabber:
         self.mon = dict(mon)
         self.key = mon_key(mon)
         self.subs = {}          # 端末 -> 欲しいフレームレート
+        self.wakes = {}         # 端末 -> (イベントループ, 新しい画面を知らせる Event)
         self.lock = threading.Lock()
         self.latest = None      # 最新の画面（高さ×幅×4 の BGRA）
         self.version = 0        # 画面が変わるたびに増える
@@ -388,13 +389,15 @@ class Grabber:
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
-    def subscribe(self, sid, fps):
+    def subscribe(self, sid, fps, loop, wake):
         with self.lock:
             self.subs[sid] = fps
+            self.wakes[sid] = (loop, wake)
 
     def unsubscribe(self, sid):
         with self.lock:
             self.subs.pop(sid, None)
+            self.wakes.pop(sid, None)
 
     def _mss_frame(self):
         shot = get_sct().grab(self.mon)
@@ -404,6 +407,13 @@ class Grabber:
         self.latest = frame
         self.version += 1
         self.published += 1  # 統計用（撮影できた枚数）
+        with self.lock:
+            wakes = list(self.wakes.values())
+        for loop, wake in wakes:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass  # サーバーの終了中
 
     def run(self):
         cam, dx_fail, idle_since, dx_next = None, 0, None, 0.0
@@ -614,6 +624,109 @@ def _nal_units(data):
     return out
 
 
+class _Bits:
+    """SPS を 1 ビットずつ読む。"""
+
+    def __init__(self, data):
+        self.s = "".join(f"{b:08b}" for b in data)
+        self.p = 0
+
+    def u(self, n):
+        v = self.s[self.p:self.p + n]
+        if len(v) < n:
+            raise ValueError("SPS が途中で終わっています")
+        self.p += n
+        return int(v, 2) if n else 0
+
+    def ue(self):
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+            if z > 32:
+                raise ValueError("SPS の値が正しくありません")
+        return (1 << z) - 1 + self.u(z)
+
+
+def _ue(v):
+    b = f"{v + 1:b}"
+    return "0" * (len(b) - 1) + b
+
+
+def sps_no_reorder(nal, reorder=0):
+    """SPS（区切り込み）に「画面の順番の入れ替えはない」と書き込んで返す。
+
+    GPU の圧縮機能によってはこれが書かれず、再生側が入れ替えに備えて 1〜2 枚待つので、その分遅れる。
+    B フレームは使わない（max_b_frames=0）ので、入れ替えは起きない。読めない形なら ValueError。
+    """
+    n = 4 if nal[2] == 0 else 3
+    b = _Bits(nal[n:n + 1] + nal[n + 1:].replace(b"\0\0\3", b"\0\0"))
+    b.u(8)
+    profile = b.u(8)
+    b.u(16)
+    b.ue()
+    if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        if b.ue() == 3:
+            b.u(1)
+        b.ue(), b.ue(), b.u(1)
+        if b.u(1):
+            raise ValueError("量子化行列つきの SPS には対応していません")
+    b.ue()
+    poc = b.ue()
+    if poc == 0:
+        b.ue()
+    elif poc == 1:
+        b.u(1), b.ue(), b.ue()
+        for _ in range(b.ue()):
+            b.ue()
+    refs = b.ue()
+    b.u(1), b.ue(), b.ue()
+    if not b.u(1):
+        b.u(1)
+    b.u(1)
+    if b.u(1):
+        b.ue(), b.ue(), b.ue(), b.ue()
+    if b.u(1):  # VUI がある。bitstream_restriction の手前まで読み進める
+        if b.u(1) and b.u(8) == 255:
+            b.u(32)
+        if b.u(1):
+            b.u(1)
+        if b.u(1):
+            b.u(4)
+            if b.u(1):
+                b.u(24)
+        if b.u(1):
+            b.ue(), b.ue()
+        if b.u(1):
+            b.u(65)
+        hrd = 0
+        for _ in range(2):
+            if b.u(1):
+                hrd = 1
+                cnt = b.ue() + 1
+                b.u(8)
+                for _ in range(cnt):
+                    b.ue(), b.ue(), b.u(1)
+                b.u(20)
+        if hrd:
+            b.u(1)
+        b.u(1)
+        head = b.s[:b.p]
+    else:
+        head = b.s[:b.p - 1] + "1" + "0" * 8  # VUI あり、中身の各項目はなし
+    # restriction あり、mv はみ出し可、サイズ制限は標準値、入れ替え枚数、ためる枚数
+    bits = head + "11" + _ue(2) + _ue(1) + _ue(15) + _ue(15) + _ue(reorder) + _ue(max(refs, reorder, 1)) + "1"
+    bits += "0" * (-len(bits) % 8)
+    raw = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    out, zeros = bytearray(nal[:n]), 0
+    for c in raw:  # 00 00 0x が区切りと間違われないように 03 をはさむ
+        if zeros >= 2 and c <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(c)
+        zeros = zeros + 1 if c == 0 else 0
+    return bytes(out)
+
+
 class H264Encoder:
     def __init__(self):
         self.ctx = None
@@ -717,6 +830,12 @@ class H264Encoder:
         if not data:
             return None
         nals = _nal_units(data)
+        if self.name != "libx264" and any(t == 7 for t, _ in nals):  # libx264 は初めから書いてくれる
+            try:
+                nals = [(t, sps_no_reorder(b) if t == 7 else b) for t, b in nals]
+                data = b"".join(b for _, b in nals)
+            except (ValueError, IndexError) as e:
+                print("  SPS を書き換えられないので、そのまま送ります:", e)
         # キーフレームかどうかは、中身に IDR（NAL の種類 5）があるかで決める。
         # 圧縮の部品によっては、IDR ではない I フレームもキーフレームと申告するため
         key = any(t == 5 for t, _ in nals)
@@ -729,6 +848,10 @@ class H264Encoder:
         return b"\x12" + struct.pack("<BHH", 1 if key else 0, w, h) + data
 
 
+
+# このファイルの中身から作る版の番号。統計に出して、新しい版で動いているかを確かめられるようにする
+with open(os.path.abspath(__file__), "rb") as _f:
+    APP_VER = hashlib.sha256(_f.read().replace(b"\r\n", b"\n")).hexdigest()[:6]
 
 MON_VER = 0  # モニター構成が変わるたびに増える
 
@@ -753,6 +876,8 @@ def info_message():
         "t": "info",
         "default": min(MONITOR_INDEX, len(MONITORS) - 1),
         "h264": av is not None,
+        "clip": CLIP_OK,
+        "ver": APP_VER,
         "monitors": [{"w": m["width"], "h": m["height"], "l": m["left"], "t": m["top"]}
                      for m in MONITORS],
     })
@@ -786,9 +911,10 @@ async def sender(ws, state):
     sid = id(state)
     grabber, seen, failing = None, -1, False
     h264, h264_dead, was_h264, last_change = None, False, False, 0.0
+    wake, due = asyncio.Event(), loop.time()
     try:
         while not ws.closed:
-            t0 = loop.time()
+            wake.clear()
             if ver != MON_VER:
                 ver = MON_VER
                 state["mon"] = min(state["mon"], len(MONITORS) - 1)
@@ -802,7 +928,7 @@ async def sender(ws, state):
                 grabber = get_grabber(mon)
                 seen = -1
                 state["force"] = True
-            grabber.subscribe(sid, state["fps"])
+            grabber.subscribe(sid, state["fps"], loop, wake)
             state["grabber"] = grabber
 
             if grabber.error and not failing:
@@ -863,7 +989,19 @@ async def sender(ws, state):
                         head = b"\x01" if i + FRAME_CHUNK >= len(data) else b"\x03"
                         async with state["lock"]:
                             await ws.send_bytes(head + part)
-            await asyncio.sleep(max(0.0, 1 / state["fps"] - (loop.time() - t0)))
+            # 次の画面が撮れたら、すぐに起きて送る。時間を決めて待つと、Windows では約 16ms 刻みでしか
+            # 待てないため、毎回寝過ごして 30fps のはずが 22fps ほどに落ちる。
+            # 変化がないときは少し長めの間隔で回る（仕上げの同じ画面が、次の新しい画面を待たせないように）
+            period = 1 / state["fps"]
+            due = max(due + period, loop.time() - period)
+            try:
+                await asyncio.wait_for(wake.wait(), max(period * 1.5, 0.06))
+            except asyncio.TimeoutError:
+                continue
+            # ほかの端末がもっと高い fps で見ているときは、この端末の fps まで間引く
+            ahead = due - loop.time()
+            if ahead > period / 2:
+                await asyncio.sleep(ahead)
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     except Exception as e:
@@ -1241,6 +1379,153 @@ async def set_audio(ws, state, on):
         state["audio_task"] = state["audio_q"] = None
 
 
+# ---------------- コピー＆ペーストの共有（文字だけ） ----------------
+CLIP_MAX = 300_000  # これより長い文字は共有しない（映像や操作が止まらないように）
+CLIP_EXEC = ThreadPoolExecutor(max_workers=1)
+CLIENTS = {}        # 認証の済んだ接続：ws -> state
+
+if sys.platform == "win32":
+    _cu = ctypes.WinDLL("user32", use_last_error=True)
+    _ck = ctypes.WinDLL("kernel32", use_last_error=True)
+    _cu.OpenClipboard.argtypes = [wintypes.HWND]
+    _cu.GetClipboardData.restype = wintypes.HANDLE
+    _cu.GetClipboardData.argtypes = [wintypes.UINT]
+    _cu.SetClipboardData.restype = wintypes.HANDLE
+    _cu.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _cu.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    _cu.RegisterClipboardFormatW.restype = wintypes.UINT
+    _cu.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    _cu.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    _cu.CreateWindowExW.restype = wintypes.HWND
+    _cu.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                    wintypes.DWORD] + [ctypes.c_int] * 4 + [
+                                    wintypes.HWND, wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p]
+    _cu.DestroyWindow.argtypes = [wintypes.HWND]
+    _ck.GlobalAlloc.restype = wintypes.HGLOBAL
+    _ck.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _ck.GlobalLock.restype = ctypes.c_void_p
+    _ck.GlobalSize.restype = ctypes.c_size_t
+    for _f in (_ck.GlobalLock, _ck.GlobalUnlock, _ck.GlobalFree, _ck.GlobalSize):
+        _f.argtypes = [wintypes.HGLOBAL]
+    CF_UNICODETEXT = 13
+    # パスワード管理アプリなどが「記録しないで」と付ける印。これが付いた内容は送らない
+    CLIP_PRIVATE = _cu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+
+    def clip_seq():
+        """クリップボードの中身が変わるたびに増える番号。"""
+        return _cu.GetClipboardSequenceNumber()
+
+    def _clip_open(hwnd):
+        for _ in range(15):  # ほかのアプリが使っている間は開けないので、少し待って試し直す
+            if _cu.OpenClipboard(hwnd):
+                return
+            time.sleep(0.02)
+        raise RuntimeError("ほかのアプリがクリップボードを使用中です")
+
+    def clip_read():
+        """クリップボードの文字を返す（文字がない・共有しない印がある場合は None）。"""
+        if not _cu.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        _clip_open(None)
+        try:
+            if _cu.IsClipboardFormatAvailable(CLIP_PRIVATE):
+                return None
+            h = _cu.GetClipboardData(CF_UNICODETEXT)
+            p = _ck.GlobalLock(h) if h else None
+            if not p:
+                return None
+            try:
+                raw = ctypes.string_at(p, _ck.GlobalSize(h) // 2 * 2)
+            finally:
+                _ck.GlobalUnlock(h)
+        finally:
+            _cu.CloseClipboard()
+        return raw.decode("utf-16-le", "replace").split("\0", 1)[0].replace("\r\n", "\n")
+
+    def clip_write(text):
+        """文字をクリップボードに入れ、入れた後の番号を返す。"""
+        text = text.replace("\0", "").replace("\r\n", "\n").replace("\n", "\r\n")
+        raw = text.encode("utf-16-le", "replace") + b"\0\0"
+        # 書き込みには持ち主のウィンドウが要るので、見えないものを一時的に作る（-3 = HWND_MESSAGE）
+        hwnd = _cu.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, wintypes.HWND(-3), None, None, None)
+        try:
+            _clip_open(hwnd)
+            try:
+                h = _ck.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+                p = _ck.GlobalLock(h) if h else None
+                if not p:
+                    raise MemoryError("メモリを確保できません")
+                ctypes.memmove(p, raw, len(raw))
+                _ck.GlobalUnlock(h)
+                _cu.EmptyClipboard()
+                if not _cu.SetClipboardData(CF_UNICODETEXT, h):
+                    _ck.GlobalFree(h)
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _cu.CloseClipboard()
+            return clip_seq()
+        finally:
+            if hwnd:
+                _cu.DestroyWindow(hwnd)
+    CLIP_OK = True
+else:
+    CLIP_OK = False
+
+
+CLIP_SEEN = None  # 最後に確認した（または自分で書き込んだ）番号
+
+
+async def clip_watcher():
+    """PC でコピーされたら、その文字を共有オンの端末に送る。"""
+    global CLIP_SEEN
+    loop = asyncio.get_running_loop()
+    CLIP_SEEN = clip_seq()
+    while True:
+        await asyncio.sleep(0.1)
+        try:
+            seq = clip_seq()
+            if seq == CLIP_SEEN:
+                continue
+            CLIP_SEEN = seq
+            targets = [(ws, st) for ws, st in CLIENTS.items() if st.get("clip")]
+            if not targets:
+                continue
+            text = await loop.run_in_executor(CLIP_EXEC, clip_read)
+            if CLIP_SEEN != seq:  # 読んでいる間に、端末側から新しい内容が届いた
+                continue
+            # 画像や共有しない内容（文字が None）でも「PC 側が新しくなった」ことは知らせる。
+            # 知らせないと、次の Ctrl+V で端末の古い文字に置き換わってしまう
+            big = bool(text) and len(text) > CLIP_MAX
+            msg = json.dumps({"t": "clip", "s": None if big else (text or None), "big": big})
+        except Exception as e:
+            print("クリップボードを読めませんでした:", e)
+            continue
+        for ws, st in targets:
+            try:
+                async with st["lock"]:
+                    await asyncio.wait_for(ws.send_str(msg), 5)
+            except Exception:
+                pass  # 切れかけの端末。ほかの端末には影響させない
+
+
+async def paste_from_client(m, ws, state, pressed):
+    """端末のクリップボードの文字を PC に入れてから、貼り付けのキーを押す。"""
+    global CLIP_SEEN
+    s = m.get("s")
+    if not (CLIP_OK and state.get("clip") and isinstance(s, str) and 0 < len(s) <= CLIP_MAX):
+        return
+    try:
+        CLIP_SEEN = await asyncio.get_running_loop().run_in_executor(CLIP_EXEC, clip_write, s)
+    except Exception as e:
+        # 古い中身を貼り付けてしまわないように、キーは押さない
+        print("クリップボードに書き込めませんでした:", e)
+        async with state["lock"]:
+            await ws.send_str(json.dumps({"t": "clip_err", "retry": True,
+                                          "msg": f"貼り付けできませんでした: {e}"}))
+        return
+    handle({"t": "kd", "key": m.get("key"), "code": m.get("code")}, state, pressed)
+
+
 # ---------------- 入力 ----------------
 def clamp01(v):
     try:
@@ -1318,6 +1603,8 @@ def handle(m, state, pressed):
             kb.type(s[:2000])
     elif t == "release":
         release_all(pressed)
+    elif t == "clipcfg":
+        state["clip"] = bool(m.get("on"))
     elif t == "stats":
         state["stats"] = bool(m.get("on"))
     elif t == "key":  # ブラウザ側が画面全体を欲しがったとき
@@ -1359,6 +1646,7 @@ async def ws_handler(request):
              "st": {"frames": 0, "bytes": 0, "enc": 0.0},
              # 接続ごとに専用のスレッドで撮影・圧縮する（複数台で見ても遅くならないように）
              "exec": ThreadPoolExecutor(max_workers=1)}
+    CLIENTS[ws] = state
     pressed = {}
     task = asyncio.create_task(sender(ws, state))
     cur_task = asyncio.create_task(cursor_sender(ws, state))
@@ -1371,6 +1659,8 @@ async def ws_handler(request):
                 m = json.loads(msg.data)
                 if m.get("t") == "audio":
                     await set_audio(ws, state, bool(m.get("on")))
+                elif m.get("t") == "paste":
+                    await paste_from_client(m, ws, state, pressed)
                 elif m.get("t") == "ping":  # 往復の時間を測るため、そのまま返す
                     async with state["lock"]:
                         await ws.send_str(json.dumps({"t": "pong", "ts": m.get("ts")}))
@@ -1390,6 +1680,7 @@ async def ws_handler(request):
             except Exception as e:
                 print("入力エラー:", e)
     finally:
+        CLIENTS.pop(ws, None)
         task.cancel()
         cur_task.cancel()
         stats_task.cancel()
@@ -1523,6 +1814,7 @@ body.sub #c{cursor:none}
 <div id="menu">
   <button data-keys="Meta,Shift,s">スクリーンショット（範囲を選ぶ）</button>
   <button data-keys="Meta,PrintScreen">スクリーンショット（全体を PC に保存）</button>
+  <button id="clipbtn">コピペの共有：オン</button>
   <button id="codecbtn">映像の方式：自動（H.264）</button>
   <button id="statsbtn">統計を表示</button>
   <button id="submode">サブディスプレイモード</button>
@@ -1566,15 +1858,25 @@ let videoQueue = Promise.resolve();
 // ---------- H.264 の再生（ブラウザの WebCodecs を使う） ----------
 let h264Ok = false, serverH264 = false, codecPref = "auto";
 try { codecPref = localStorage.getItem("rd_codec") || "auto"; } catch(_) {}
+// WebCodecs は https などの安全なページでしか使えない。使えないときは、http でも使える
+// 動画プレーヤー（MSE）で再生する。Safari は遅延を確かめられていないので、対象にしない（JPEG のまま）
+let useMse = false;
+const isSafari = /^((?!chrome|chromium|android|crios|fxios).)*safari/i.test(navigator.userAgent) ||
+                 /iPad|iPhone|iPod/.test(navigator.userAgent);
+function tryMse(){
+  if (!isSafari && window.MediaSource && mseVideo.requestVideoFrameCallback && MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')) {
+    useMse = h264Ok = true;
+    sendCfg();
+  } else if (!window.isSecureContext) {
+    setTimeout(() => showStatus(
+      "http で開いているため H.264 が使えず、JPEG で表示しています。" +
+      "https の URL で開くか、ブラウザの設定でこのアドレスを安全扱いにすると軽くなります（README 参照）", 8000), 2500);
+  }
+}
 if (typeof VideoDecoder !== "undefined") {
   VideoDecoder.isConfigSupported({codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080})
-    .then(r => { h264Ok = !!r.supported; sendCfg(); }).catch(() => {});
-} else if (!window.isSecureContext) {
-  // H.264 の再生（WebCodecs）は、https の安全な接続のページでしか使えない
-  setTimeout(() => showStatus(
-    "http で開いているため H.264 が使えず、JPEG で表示しています。" +
-    "https の URL で開くか、ブラウザの設定でこのアドレスを安全扱いにすると軽くなります（README 参照）", 8000), 2500);
-}
+    .then(r => { if (r.supported) { h264Ok = true; sendCfg(); } else tryMse(); }).catch(tryMse);
+} else setTimeout(tryMse, 0);  // sendCfg などの準備ができてから
 // ブラウザが「対応している」と答えても、実際には再生できないことがある（Linux の Firefox など）。
 // H.264 で映像が一度も映らない・エラーが続くときは、このページを開いている間だけ JPEG に戻す。
 let h264Broken = false, h264Errors = 0, h264Watch = null, h264Shown = false;
@@ -1596,6 +1898,7 @@ function giveUpH264(why){
   console.warn("H.264 をやめて JPEG にします:", why);
   try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
   vdec = null;
+  mseClose();
   showStatus("このブラウザでは H.264 を再生できなかったため、JPEG に切り替えました（" + (why || "理由不明") + "）", 8000);
   sendCfg();
 }
@@ -1674,7 +1977,8 @@ function applyH264(buf){
     const codec = "avc1." + h(sps[1]) + h(sps[2]) + h(sps[3]);
     const desc = avcDescription(sps, pps);
     const descKey = Array.from(desc).join(",");
-    if (!vdec || vdec.state === "closed" || codec !== vdecCodec || W !== vdecW || H !== vdecH || descKey !== vdecDesc) {
+    if (useMse) { mseKey(codec, desc, descKey, W, H); needKey = false; }
+    else    if (!vdec || vdec.state === "closed" || codec !== vdecCodec || W !== vdecW || H !== vdecH || descKey !== vdecDesc) {
       try { if (vdec && vdec.state !== "closed") vdec.close(); } catch(_) {}
       vdec = new VideoDecoder({
         output: onVideoFrame,
@@ -1699,6 +2003,10 @@ function applyH264(buf){
     }
     needKey = false;
   }
+  if (useMse) {
+    if (needKey || !mse) requestKey(); else msePush(data, key);
+    return;
+  }
   if (needKey || !vdec || vdec.state !== "configured") { requestKey(); return; }
   // 再生が追いつかずにたまってきたら、次のキーフレームまで飛ばして遅れを取り戻す
   if (vdec.decodeQueueSize > 6 && !key) { needKey = true; requestKey(); return; }
@@ -1712,6 +2020,168 @@ function applyH264(buf){
     if (++h264Errors >= 3) giveUpH264(e && e.message); else requestKey();
   }
 }
+// ---------- H.264 の再生（動画プレーヤー＝MSE。http のページ用） ----------
+// 1 枚ずつ小さな動画ファイル（fMP4）の断片にして <video> に渡し、映った画面を fb に写す。
+// 時刻は「届いた順に一定間隔」で付ける。画面が止まっている間は再生も最後の 1 枚で止まって待つ。
+const MSE_SCALE = 10000;      // 1 秒 = 10000
+// 1 枚の長さを実際の間隔より少し短くして、再生がいつも最新の 1 枚に追いついているようにする。
+// 1.0 だと届き方のゆらぎの分だけ遅れがたまり、短すぎるとコマ落ちする（0.7 が測って一番よかった）
+const MSE_STEP = 0.7;
+// 端末の再生部品によっては、次の 1 枚が届くまで今の 1 枚を出さないなど、遅れ方の癖が違う。
+// 映像が動き出したら順に試して測り、一番遅れの少ないものを使う（結果は統計に出る）。
+//   aud : 1 枚ごとに「ここで区切り」の印を後ろに付ける   step : 1 枚の長さ（間隔に対する割合）
+const MSE_WAYS = [{n: "標準", step: MSE_STEP}, {n: "区切り", step: MSE_STEP, aud: true},
+                  {n: "短く", step: 0.4}, {n: "両方", step: 0.4, aud: true}];
+const MSE_AUD = new Uint8Array([0, 0, 0, 2, 0x09, 0xF0]);
+const TUNE_SKIP = 12, TUNE_COUNT = 60;  // 切り替えた直後の枚数は数えず、その後の枚数で比べる
+let tune = {i: 0, got: 0, shown: 0, lat: [], res: [], fps: 0, audBad: false};
+function tuneReset(fps){ tune = {i: 0, got: 0, shown: 0, lat: [], res: [], fps, audBad: tune.audBad}; }
+const tuneDone = () => tune.res.length >= MSE_WAYS.length;
+function tuneNext(){
+  const a = tune.lat.sort((x, y) => x - y);
+  tune.res.push({ms: a.length ? a[a.length >> 1] : 9999, rate: tune.shown / TUNE_COUNT});
+  tune.got = tune.shown = 0; tune.lat = [];
+  if (!tuneDone()) { tune.i++; if (MSE_WAYS[tune.i].aud && tune.audBad) tuneNext(); return; }
+  // コマ落ちが増える方法は選ばない。差が 4ms 以内なら標準のままにする
+  let best = 0;
+  tune.res.forEach((v, i) => { if (v.rate > tune.res[0].rate - 0.08 && v.ms < tune.res[best].ms - 4) best = i; });
+  tune.i = best;
+}
+const tuneText = () => MSE_WAYS.map((w, i) => (tuneDone() && i === tune.i ? "★" : "") + w.n + " " +
+  (tune.res[i] ? (tune.res[i].ms > 9000 ? "-" : tune.res[i].ms.toFixed(0)) : i === tune.i ? "測定中" : "-")).join("  ");
+let mse = null, mseErrors = 0;
+const mseVideo = document.createElement("video");
+mseVideo.muted = true; mseVideo.playsInline = true; mseVideo.disableRemotePlayback = true;
+// 画面の外や非表示だと再生が止められるので、表示用の canvas の裏に小さく置く
+mseVideo.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;z-index:-1;pointer-events:none";
+document.body.appendChild(mseVideo);
+
+function concatU8(list){
+  let n = 0; for (const a of list) n += a.length;
+  const out = new Uint8Array(n); let o = 0;
+  for (const a of list) { out.set(a, o); o += a.length; }
+  return out;
+}
+const u32 = (...v) => { const a = new Uint8Array(v.length * 4), d = new DataView(a.buffer); v.forEach((x, i) => d.setUint32(i * 4, x)); return a; };
+const u16 = (...v) => { const a = new Uint8Array(v.length * 2), d = new DataView(a.buffer); v.forEach((x, i) => d.setUint16(i * 2, x)); return a; };
+const chars = s => Uint8Array.from(s, c => c.charCodeAt(0));
+const box = (type, ...parts) => { const b = concatU8(parts); return concatU8([u32(b.length + 8), chars(type), b]); };
+const MATRIX = u32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
+function mp4Init(W, H, avcC){
+  const zero = n => new Uint8Array(n);
+  const avc1 = box("avc1", zero(6), u16(1), zero(16), u16(W, H), u32(0x480000, 0x480000, 0), u16(1),
+                   zero(32), u16(0x18, 0xFFFF), box("avcC", avcC));
+  const stbl = box("stbl", box("stsd", u32(0, 1), avc1), box("stts", u32(0, 0)), box("stsc", u32(0, 0)),
+                   box("stsz", u32(0, 0, 0)), box("stco", u32(0, 0)));
+  const minf = box("minf", box("vmhd", u32(1, 0, 0)), box("dinf", box("dref", u32(0, 1), box("url ", u32(1)))), stbl);
+  const mdia = box("mdia", box("mdhd", u32(0, 0, 0, MSE_SCALE, 0), u16(0x55C4, 0)),
+                   box("hdlr", u32(0, 0), chars("vide"), zero(12), chars("video\0")), minf);
+  const trak = box("trak", box("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0, 0, 0), MATRIX, u32(W << 16 >>> 0, H << 16 >>> 0)), mdia);
+  // 長さを 0（不明）にしておくと、ブラウザは生放送とみなして、ためこまずに再生する
+  return concatU8([
+    box("ftyp", chars("isom"), u32(0x200), chars("isomiso2avc1mp41")),
+    box("moov", box("mvhd", u32(0, 0, 0, MSE_SCALE, 0, 0x10000), u16(0x100, 0), u32(0, 0), MATRIX, zero(24), u32(2)),
+        trak, box("mvex", box("trex", u32(0, 1, 1, 0, 0, 0))))]);
+}
+function mp4Frame(seq, pts, dur, key, data){
+  const moof = off => box("moof", box("mfhd", u32(0, seq)),
+    box("traf", box("tfhd", u32(0x20000, 1)), box("tfdt", u32(0, pts)),
+        box("trun", u32(0x701, 1, off, dur, data.length, key ? 0x2000000 : 0x1010000))));
+  return concatU8([moof(moof(0).length + 8), u32(data.length + 8), chars("mdat"), data]);
+}
+function mseClose(){
+  if (!mse) return;
+  const m = mse; mse = null;
+  clearTimeout(m.watch);
+  mseVideo.removeAttribute("src"); mseVideo.load();
+  URL.revokeObjectURL(m.url);
+  decStart.length = 0;
+}
+function mseFail(m, why){
+  if (mse !== m) return;
+  console.warn("動画プレーヤーでの再生に失敗しました:", why);
+  if (MSE_WAYS[tune.i].aud) { tune.audBad = true; tuneReset(tune.fps); }  // 区切りの印を受け付けない端末
+  mseClose(); needKey = true;
+  if (++mseErrors >= 3) giveUpH264(why); else requestKey();
+}
+function mseKey(codec, desc, descKey, W, H){
+  if (mse && mse.key === descKey + W + "x" + H) return;
+  mseClose();
+  const ms = new MediaSource();
+  const m = mse = {key: descKey + W + "x" + H, ms, sb: null, url: URL.createObjectURL(ms), seq: 0, pts: 0,
+                   queue: [mp4Init(W, H, desc)], keys: [], watch: 0, shown: false};
+  ms.addEventListener("sourceopen", () => {
+    if (mse !== m || m.sb) return;
+    try { m.sb = ms.addSourceBuffer(`video/mp4; codecs="${codec}"`); }
+    catch (e) { mseFail(m, e.message); return; }
+    m.sb.addEventListener("updateend", () => mseFlush(m));
+    mseFlush(m);
+  });
+  mseVideo.src = m.url;
+  mseVideo.play().catch(() => {});
+  m.watch = setTimeout(() => { if (!m.shown) mseFail(m, "4 秒たっても映らない"); }, 4000);
+}
+mseVideo.addEventListener("error", () => { if (mse) mseFail(mse, mseVideo.error && mseVideo.error.message); });
+function mseFlush(m){
+  if (mse !== m || !m.sb || m.sb.updating) return;
+  try {
+    if (m.queue.length) {
+      const q = m.queue; m.queue = [];
+      m.sb.appendBuffer(q.length === 1 ? q[0] : concatU8(q));
+    } else if (m.keys.length > 1 && mseVideo.currentTime > m.keys[1] + 0.5) {
+      // 見終わった分を捨てる。続きの再生に要るので、必ずキーフレームの手前までにする
+      m.keys.shift();
+      m.sb.remove(0, m.keys[0]);
+    }
+  } catch (e) { mseFail(m, e.message); }
+}
+function msePush(data, key){
+  const m = mse, fps = Number(document.getElementById("fps").value) || 30;
+  if (tune.fps !== fps) tuneReset(fps);
+  const way = MSE_WAYS[tune.i], now = performance.now();
+  const dur = Math.round(MSE_SCALE / fps * way.step);
+  if (way.aud) data = concatU8([data, MSE_AUD]);
+  // 動いている間だけ測る（止まっている間の遅れは、比べても意味がない）
+  const steady = now - (m.last || 0) < 1500 / fps + 20 && !document.hidden;
+  m.last = now;
+  if (!tuneDone() && steady && ++tune.got > TUNE_SKIP + TUNE_COUNT) tuneNext();
+  if (key) m.keys.push(m.pts / MSE_SCALE);
+  decStart.push({pts: m.pts / MSE_SCALE, t: now, i: !tuneDone() && steady && tune.got > TUNE_SKIP ? tune.i : -1});
+  m.queue.push(mp4Frame(++m.seq, m.pts, dur, key, data));
+  m.pts += dur; m.dur = dur;
+  mseFlush(m);
+  // 再生が遅れてきたら、速く再生して追いつく。大きく遅れたら（タブを隠していたときなど）、
+  // キーフレームをもらってそこまで飛ばす
+  const lag = m.pts / MSE_SCALE - mseVideo.currentTime, f = lag * fps;
+  if (lag > 1) {
+    if (key) mseVideo.currentTime = (m.pts - dur) / MSE_SCALE;
+    else if (!document.hidden) requestKey();
+  }
+  const rate = f > 8 ? 4 : f > 3 ? 1.5 : 1;
+  if (mseVideo.playbackRate !== rate) mseVideo.playbackRate = rate;
+  if (mseVideo.paused && !document.hidden) mseVideo.play().catch(() => {});
+}
+function mseShown(now, meta){
+  if (mse) {
+    mse.shown = h264Shown = true; mseErrors = 0;
+    const W = mseVideo.videoWidth, H = mseVideo.videoHeight;
+    if (fb.width !== W || fb.height !== H) { fb.width = W; fb.height = H; }
+    fbx.drawImage(mseVideo, 0, 0);
+    frame = fb;
+    requestDraw();
+    let t0;
+    while (decStart.length && decStart[0].pts <= meta.mediaTime + 0.001) {
+      const f = decStart.shift(); t0 = f.t;
+      if (f.i === tune.i && !tuneDone() && (!decStart.length || decStart[0].pts > meta.mediaTime + 0.001)) {
+        tune.shown++; tune.lat.push(performance.now() - t0);
+      }
+    }
+    stat.frames++; if (t0 !== undefined) stat.decMs += performance.now() - t0;
+    stat.lagMs += Math.max(0, mse.pts - mse.dur - meta.mediaTime * MSE_SCALE) / MSE_SCALE * 1000;
+  }
+  mseVideo.requestVideoFrameCallback(mseShown);
+}
+if (mseVideo.requestVideoFrameCallback) mseVideo.requestVideoFrameCallback(mseShown);
 async function applyVideo(buf){
   const tDec = performance.now();
   const kind = buf[0];
@@ -1989,11 +2459,18 @@ function connect(){
       }
       else if (m.t === "info") {
         authed = true; setupMonitors(m);
+        serverVer = m.ver || "-";
+        serverClip = !!m.clip; sendClipCfg();
         if (statsOn) send({t:"stats", on:true});
         if (audioOn) send({t:"audio", on:true});
       }
       else if (m.t === "blocked") showStatus("PC がロック画面や確認画面になっているため映せません。PC 側で解除すると自動で戻ります");
       else if (m.t === "unblocked") showStatus("映像が戻りました", 1500);
+      else if (m.t === "clip") onHostClip(m);
+      else if (m.t === "clip_err") {
+        if (m.retry) { lastLocal = null; localMaybeNew = true; }  // もう一度 Ctrl+V すれば送り直す
+        showStatus(m.msg, 4000);
+      }
       else if (m.t === "restarting") showStatus("再起動しています…");
       else if (m.t === "bye") { quitting = true; showStatus("サーバーを終了しました"); }
       else if (m.t === "audio") { aFmt = m; nextT = 0; }
@@ -2238,6 +2715,92 @@ function touchEnd(e, cancelled){
 cv.addEventListener("touchend", e => touchEnd(e, false), {passive:false});
 cv.addEventListener("touchcancel", e => touchEnd(e, true), {passive:false});
 
+// ---------- コピー＆ペーストの共有（文字だけ） ----------
+// http のページでは navigator.clipboard が使えないので、ブラウザの「貼り付け」イベントと
+// execCommand("copy") を使う（どちらも http でも動く）。
+let serverVer = "-", serverClip = false, clipOn = true;
+let hostClip = null;       // PC でコピーされたが、まだこの端末のクリップボードに入れられていない文字
+let lastLocal = null;      // この端末のクリップボードの、最後に確認した中身
+let localMaybeNew = true;  // この端末で新しくコピーされた可能性があるか（ほかのウィンドウに移ったら true）
+let pasteWait = null;      // Ctrl+V を押して、ブラウザから中身が届くのを待っている間のキー操作
+try { clipOn = localStorage.getItem("rd_clip") !== "0"; } catch(_) {}
+const normNL = s => s.replace(/\r\n/g, "\n");
+const clipActive = () => serverClip && clipOn && !subMode;
+const clipBtn = document.getElementById("clipbtn");
+function sendClipCfg(){
+  clipBtn.style.display = serverClip ? "" : "none";
+  clipBtn.textContent = "コピペの共有：" + (clipOn ? "オン" : "オフ");
+  if (serverClip) send({t:"clipcfg", on: clipActive()});
+}
+clipBtn.addEventListener("click", () => {
+  document.getElementById("menu").classList.remove("show");
+  clipOn = !clipOn; hostClip = null; localMaybeNew = true;
+  try { localStorage.setItem("rd_clip", clipOn ? "1" : "0"); } catch(_) {}
+  sendClipCfg();
+  showStatus(clipOn ? "この端末と PC でコピーした文字を共有します" : "コピペの共有をオフにしました", 2500);
+});
+function onHostClip(m){
+  if (!clipActive()) return;
+  hostClip = m.s; localMaybeNew = false;  // PC 側のほうが新しい（画像などのときは m.s が null）
+  if (m.big) showStatus("PC でコピーした文字が長すぎるため、この端末には共有しませんでした", 4000);
+  writeLocalClip();
+}
+function writeLocalClip(){
+  if (hostClip === null || !document.hasFocus()) return;
+  const text = hostClip;
+  const done = () => { if (hostClip === text) { hostClip = null; lastLocal = text; } };
+  if (document.activeElement !== kbd) {  // 文字入力中は、キーボードが閉じてしまうので触らない
+    const prev = document.activeElement, ta = document.createElement("textarea");
+    ta.value = text; ta.readOnly = true;
+    ta.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px";
+    document.body.appendChild(ta);
+    let ok = false;
+    try { ta.focus({preventScroll: true}); ta.select(); ok = document.execCommand("copy"); } catch(_) {}
+    ta.remove();
+    if (prev && prev !== document.body && prev.focus) prev.focus({preventScroll: true});
+    if (ok) { done(); return; }
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+}
+// ブラウザは、操作の直後にしかコピーを許さない。入れられなかった分は、次の操作のときに入れる
+for (const n of ["mousedown", "mouseup", "keydown", "keyup", "touchend"])
+  addEventListener(n, () => { if (hostClip !== null) writeLocalClip(); }, {capture: true, passive: true});
+addEventListener("blur", () => { localMaybeNew = true; });
+
+// 貼り付けの中身を待っている間は、キー操作の順番が入れ替わらないようにためておく
+function sendKey(o){ if (pasteWait) pasteWait.queue.push(o); else send(o); }
+function isPasteKey(e){
+  if (e.altKey || e.metaKey) return false;
+  return (e.ctrlKey && e.code === "KeyV") || (e.shiftKey && !e.ctrlKey && e.key === "Insert");
+}
+function finishPaste(text){
+  const w = pasteWait;
+  if (!w) return;
+  pasteWait = null; clearTimeout(w.timer);
+  const key = {key: w.key, code: w.code};
+  const s = text ? normNL(text) : "";
+  let first = {t:"kd", ...key};
+  if (s) {
+    // PC でコピーした後に、この端末の古い中身で上書きしてしまわないようにする
+    const fresh = localMaybeNew && hostClip === null && s !== lastLocal;
+    if (fresh && (s.length > 300000 || new Blob([JSON.stringify(s)]).size > 900000)) {
+      first = null;
+      showStatus("コピーした文字が長すぎるため、貼り付けできません", 4000);
+    } else {
+      if (fresh) first = {t:"paste", s, ...key};
+      lastLocal = s;
+    }
+    localMaybeNew = false;
+  }
+  if (first) send(first);
+  w.queue.forEach(send);
+}
+document.addEventListener("paste", e => {
+  if (!pasteWait) return;  // 文字入力欄への貼り付けや、Linux の中クリック貼り付け
+  e.preventDefault();
+  finishPaste(e.clipboardData ? e.clipboardData.getData("text/plain") : "");
+});
+
 // ---------- キーボード（そのまま転送） ----------
 addEventListener("keydown", e => {
   if (lockEl.classList.contains("show")) {
@@ -2248,17 +2811,22 @@ addEventListener("keydown", e => {
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
   if (subMode) return;
   if (e.isComposing || e.key === "Process" || e.key === "Unidentified") return;
-  e.preventDefault(); send({t:"kd", key:e.key, code:e.code});
+  if (clipActive() && isPasteKey(e) && !e.repeat && !pasteWait) {
+    // preventDefault しないと、ブラウザが「貼り付け」イベントで中身を渡してくれる
+    pasteWait = {key: e.key, code: e.code, queue: [], timer: setTimeout(() => finishPaste(""), 300)};
+    return;
+  }
+  e.preventDefault(); sendKey({t:"kd", key:e.key, code:e.code});
 });
 addEventListener("keyup", e => {
   if (lockEl.classList.contains("show")) return;
   if (subMode) return;
   if (document.activeElement === kbd || document.activeElement.tagName === "SELECT") return;
   if (e.key === "Process" || e.key === "Unidentified") return;
-  e.preventDefault(); send({t:"ku", key:e.key, code:e.code});
+  e.preventDefault(); sendKey({t:"ku", key:e.key, code:e.code});
 });
-addEventListener("blur", () => send({t:"release"}));
-document.addEventListener("visibilitychange", () => { if (document.hidden) send({t:"release"}); });
+addEventListener("blur", () => sendKey({t:"release"}));
+document.addEventListener("visibilitychange", () => { if (document.hidden) sendKey({t:"release"}); });
 
 // ---------- 文字入力モード（iPad のソフトキーボードや手元の日本語入力） ----------
 const SENT = "\u200b";
@@ -2395,6 +2963,7 @@ async function keepAwake(){
 document.addEventListener("visibilitychange", () => { if (subMode && !document.hidden) keepAwake(); });
 async function setSubMode(on, fromClick){
   subMode = on;
+  sendClipCfg();
   document.body.classList.toggle("sub", on);
   document.getElementById("submode").classList.toggle("on", on);
   document.getElementById("submode").textContent = on ? "サブディスプレイモードを終了" : "サブディスプレイモード";
@@ -2422,7 +2991,7 @@ document.getElementById("submode").addEventListener("click", () => {
   setSubMode(!subMode, true);
 });
 // ---------- 統計表示（どこで時間がかかっているかを見る） ----------
-const stat = {frames: 0, decMs: 0, bytes: 0, rtt: null, server: null};
+const stat = {frames: 0, decMs: 0, lagMs: 0, bytes: 0, rtt: null, server: null};
 let statsOn = false, statsTimer = null;
 const statsEl = document.getElementById("stats"), statsBtn = document.getElementById("statsbtn");
 function setStats(on){
@@ -2433,7 +3002,7 @@ function setStats(on){
   send({t:"stats", on});
   clearInterval(statsTimer);
   if (!on) return;
-  stat.frames = stat.decMs = stat.bytes = 0;
+  stat.frames = stat.decMs = stat.bytes = stat.lagMs = 0;
   statsTimer = setInterval(() => {
     send({t:"ping", ts: performance.now()});
     const sv = stat.server || {};
@@ -2444,11 +3013,12 @@ function setStats(on){
       `  受信 ${Math.round(stat.bytes * 8 / 1000)} kbps\n` +
       "通信\n" +
       `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
-      "Windows\n" +
+      (useMse && mse ? `  未再生 ${stat.frames ? (stat.lagMs / stat.frames).toFixed(0) : "-"} ms   映像 ${fb.width}×${fb.height}\n  調整 ${tuneText()}\n` : "") +
+      `Windows（版 ${serverVer}）\n` +
       `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
-      `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
+      `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (useMse ? "（動画プレーヤーで再生）" : hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
       `  圧縮 ${sv.enc_ms ?? "-"} ms   送信量 ${sv.kbps ?? "-"} kbps`;
-    stat.frames = stat.decMs = stat.bytes = 0;
+    stat.frames = stat.decMs = stat.bytes = stat.lagMs = 0;
   }, 1000);
 }
 statsBtn.addEventListener("click", () => { menu.classList.remove("show"); setStats(!statsOn); });
@@ -2604,9 +3174,13 @@ def main():
 
     async def start_bg(app):
         app["watcher"] = asyncio.create_task(monitor_watcher())
+        if CLIP_OK:
+            app["clip"] = asyncio.create_task(clip_watcher())
 
     async def stop_bg(app):
         app["watcher"].cancel()
+        if "clip" in app:
+            app["clip"].cancel()
 
     app.on_startup.append(start_bg)
     app.on_cleanup.append(stop_bg)

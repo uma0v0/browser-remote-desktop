@@ -2027,6 +2027,28 @@ const MSE_SCALE = 10000;      // 1 秒 = 10000
 // 1 枚の長さを実際の間隔より少し短くして、再生がいつも最新の 1 枚に追いついているようにする。
 // 1.0 だと届き方のゆらぎの分だけ遅れがたまり、短すぎるとコマ落ちする（0.7 が測って一番よかった）
 const MSE_STEP = 0.7;
+// 端末の再生部品によっては、次の 1 枚が届くまで今の 1 枚を出さないなど、遅れ方の癖が違う。
+// 映像が動き出したら順に試して測り、一番遅れの少ないものを使う（結果は統計に出る）。
+//   aud : 1 枚ごとに「ここで区切り」の印を後ろに付ける   step : 1 枚の長さ（間隔に対する割合）
+const MSE_WAYS = [{n: "標準", step: MSE_STEP}, {n: "区切り", step: MSE_STEP, aud: true},
+                  {n: "短く", step: 0.4}, {n: "両方", step: 0.4, aud: true}];
+const MSE_AUD = new Uint8Array([0, 0, 0, 2, 0x09, 0xF0]);
+const TUNE_SKIP = 12, TUNE_COUNT = 60;  // 切り替えた直後の枚数は数えず、その後の枚数で比べる
+let tune = {i: 0, got: 0, shown: 0, lat: [], res: [], fps: 0, audBad: false};
+function tuneReset(fps){ tune = {i: 0, got: 0, shown: 0, lat: [], res: [], fps, audBad: tune.audBad}; }
+const tuneDone = () => tune.res.length >= MSE_WAYS.length;
+function tuneNext(){
+  const a = tune.lat.sort((x, y) => x - y);
+  tune.res.push({ms: a.length ? a[a.length >> 1] : 9999, rate: tune.shown / TUNE_COUNT});
+  tune.got = tune.shown = 0; tune.lat = [];
+  if (!tuneDone()) { tune.i++; if (MSE_WAYS[tune.i].aud && tune.audBad) tuneNext(); return; }
+  // コマ落ちが増える方法は選ばない。差が 4ms 以内なら標準のままにする
+  let best = 0;
+  tune.res.forEach((v, i) => { if (v.rate > tune.res[0].rate - 0.08 && v.ms < tune.res[best].ms - 4) best = i; });
+  tune.i = best;
+}
+const tuneText = () => MSE_WAYS.map((w, i) => (tuneDone() && i === tune.i ? "★" : "") + w.n + " " +
+  (tune.res[i] ? (tune.res[i].ms > 9000 ? "-" : tune.res[i].ms.toFixed(0)) : i === tune.i ? "測定中" : "-")).join("  ");
 let mse = null, mseErrors = 0;
 const mseVideo = document.createElement("video");
 mseVideo.muted = true; mseVideo.playsInline = true; mseVideo.disableRemotePlayback = true;
@@ -2078,6 +2100,7 @@ function mseClose(){
 function mseFail(m, why){
   if (mse !== m) return;
   console.warn("動画プレーヤーでの再生に失敗しました:", why);
+  if (MSE_WAYS[tune.i].aud) { tune.audBad = true; tuneReset(tune.fps); }  // 区切りの印を受け付けない端末
   mseClose(); needKey = true;
   if (++mseErrors >= 3) giveUpH264(why); else requestKey();
 }
@@ -2114,9 +2137,16 @@ function mseFlush(m){
 }
 function msePush(data, key){
   const m = mse, fps = Number(document.getElementById("fps").value) || 30;
-  const dur = Math.round(MSE_SCALE / fps * MSE_STEP);
+  if (tune.fps !== fps) tuneReset(fps);
+  const way = MSE_WAYS[tune.i], now = performance.now();
+  const dur = Math.round(MSE_SCALE / fps * way.step);
+  if (way.aud) data = concatU8([data, MSE_AUD]);
+  // 動いている間だけ測る（止まっている間の遅れは、比べても意味がない）
+  const steady = now - (m.last || 0) < 1500 / fps + 20 && !document.hidden;
+  m.last = now;
+  if (!tuneDone() && steady && ++tune.got > TUNE_SKIP + TUNE_COUNT) tuneNext();
   if (key) m.keys.push(m.pts / MSE_SCALE);
-  decStart.push({pts: m.pts / MSE_SCALE, t: performance.now()});
+  decStart.push({pts: m.pts / MSE_SCALE, t: now, i: !tuneDone() && steady && tune.got > TUNE_SKIP ? tune.i : -1});
   m.queue.push(mp4Frame(++m.seq, m.pts, dur, key, data));
   m.pts += dur; m.dur = dur;
   mseFlush(m);
@@ -2140,7 +2170,12 @@ function mseShown(now, meta){
     frame = fb;
     requestDraw();
     let t0;
-    while (decStart.length && decStart[0].pts <= meta.mediaTime + 0.001) t0 = decStart.shift().t;
+    while (decStart.length && decStart[0].pts <= meta.mediaTime + 0.001) {
+      const f = decStart.shift(); t0 = f.t;
+      if (f.i === tune.i && !tuneDone() && (!decStart.length || decStart[0].pts > meta.mediaTime + 0.001)) {
+        tune.shown++; tune.lat.push(performance.now() - t0);
+      }
+    }
     stat.frames++; if (t0 !== undefined) stat.decMs += performance.now() - t0;
     stat.lagMs += Math.max(0, mse.pts - mse.dur - meta.mediaTime * MSE_SCALE) / MSE_SCALE * 1000;
   }
@@ -2978,7 +3013,7 @@ function setStats(on){
       `  受信 ${Math.round(stat.bytes * 8 / 1000)} kbps\n` +
       "通信\n" +
       `  往復 ${stat.rtt == null ? "-" : stat.rtt.toFixed(1)} ms\n` +
-      (useMse && mse ? `  未再生 ${stat.frames ? (stat.lagMs / stat.frames).toFixed(0) : "-"} ms   映像 ${fb.width}×${fb.height}\n` : "") +
+      (useMse && mse ? `  未再生 ${stat.frames ? (stat.lagMs / stat.frames).toFixed(0) : "-"} ms   映像 ${fb.width}×${fb.height}\n  調整 ${tuneText()}\n` : "") +
       `Windows（版 ${serverVer}）\n` +
       `  撮影 ${sv.cap_fps ?? "-"} fps (${sv.method ?? "-"})   送信 ${sv.sent_fps ?? "-"} fps / 目標 ${sv.target_fps ?? "-"}\n` +
       `  方式 ${sv.codec ?? "-"}${String(sv.codec || "").startsWith("H.264") ? (useMse ? "（動画プレーヤーで再生）" : hwPref === "prefer-software" ? "（この端末は CPU で再生）" : "") : ""}\n` +
